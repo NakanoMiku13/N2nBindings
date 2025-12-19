@@ -1,0 +1,478 @@
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace N2nBindings
+{
+    /// <summary>
+    /// High-level wrapper for the n2n edge client.
+    /// Provides a managed interface with events and async operations.
+    /// </summary>
+    public class N2nEdge : IDisposable
+    {
+        #region Fields
+
+        private bool _disposed;
+        private bool _initialized;
+        private N2nNative.StatusCallback? _statusCallbackDelegate;
+        private N2nNative.ErrorCallback? _errorCallbackDelegate;
+        private N2nNative.LogCallback? _logCallbackDelegate;
+        private N2nNative.SocketCallback? _socketCallbackDelegate;
+
+        #endregion
+
+        #region Events
+
+        /// <summary>
+        /// Raised when the connection status changes.
+        /// </summary>
+        public event EventHandler<StatusChangedEventArgs>? StatusChanged;
+
+        /// <summary>
+        /// Raised when an error occurs.
+        /// </summary>
+        public event EventHandler<ErrorEventArgs>? ErrorOccurred;
+
+        /// <summary>
+        /// Raised when a log message is received.
+        /// </summary>
+        public event EventHandler<LogEventArgs>? LogReceived;
+
+        /// <summary>
+        /// Raised when a new socket is created or recreated.
+        /// On Android, you MUST protect this socket using VpnService.Protect() to avoid routing loops.
+        /// This event may be raised multiple times during a session (e.g., on supernode reconnection).
+        /// </summary>
+        public event EventHandler<SocketCreatedEventArgs>? SocketCreated;
+
+        #endregion
+
+        #region Properties
+
+        /// <summary>
+        /// Gets the current connection status.
+        /// </summary>
+        public N2nNative.N2nStatus Status => N2nNative.n2n_android_get_status();
+
+        /// <summary>
+        /// Gets whether the edge client is currently running.
+        /// </summary>
+        public bool IsRunning => N2nNative.n2n_android_is_running();
+
+        /// <summary>
+        /// Gets whether the edge is connected to a supernode.
+        /// </summary>
+        public bool IsConnected => Status == N2nNative.N2nStatus.Connected;
+
+        /// <summary>
+        /// Gets the last error message.
+        /// </summary>
+        public string LastError => N2nNative.GetErrorMessage();
+
+        /// <summary>
+        /// Gets the native library version.
+        /// </summary>
+        public static string Version => N2nNative.GetVersion();
+
+        #endregion
+
+        #region Constructor / Destructor
+
+        /// <summary>
+        /// Creates a new N2nEdge instance.
+        /// </summary>
+        public N2nEdge()
+        {
+            Initialize();
+        }
+
+        /// <summary>
+        /// Finalizer
+        /// </summary>
+        ~N2nEdge()
+        {
+            Dispose(false);
+        }
+
+        #endregion
+
+        #region Initialization
+
+        private void Initialize()
+        {
+            if (_initialized) return;
+
+            int result = N2nNative.n2n_android_init();
+            if (result != 0)
+            {
+                throw new InvalidOperationException($"Failed to initialize n2n library: error {result}");
+            }
+
+            // Set up callbacks
+            SetupCallbacks();
+
+            _initialized = true;
+        }
+
+        private void SetupCallbacks()
+        {
+            // Create delegates and prevent them from being garbage collected
+            _statusCallbackDelegate = OnNativeStatusCallback;
+            _errorCallbackDelegate = OnNativeErrorCallback;
+            _logCallbackDelegate = OnNativeLogCallback;
+            _socketCallbackDelegate = OnNativeSocketCallback;
+
+            N2nNative.n2n_android_set_status_callback(_statusCallbackDelegate, IntPtr.Zero);
+            N2nNative.n2n_android_set_error_callback(_errorCallbackDelegate, IntPtr.Zero);
+            N2nNative.n2n_android_set_log_callback(_logCallbackDelegate, IntPtr.Zero);
+            N2nNative.n2n_android_set_socket_callback(_socketCallbackDelegate, IntPtr.Zero);
+        }
+
+        #endregion
+
+        #region Public Methods
+
+        /// <summary>
+        /// Starts the edge client with the specified configuration.
+        /// </summary>
+        /// <param name="config">Edge configuration</param>
+        /// <param name="tunFd">TUN file descriptor from VpnService</param>
+        /// <returns>0 on success, negative on error</returns>
+        public int Start(N2nConfiguration config, int tunFd)
+        {
+            ThrowIfDisposed();
+
+            var validationError = config.Validate();
+            if (validationError != null)
+            {
+                throw new ArgumentException(validationError, nameof(config));
+            }
+
+            if (tunFd < 0)
+            {
+                throw new ArgumentException("Invalid TUN file descriptor", nameof(tunFd));
+            }
+
+            var nativeConfig = config.ToNative();
+            return N2nNative.n2n_android_start(ref nativeConfig, tunFd);
+        }
+
+        /// <summary>
+        /// Starts the edge client asynchronously.
+        /// </summary>
+        /// <param name="config">Edge configuration</param>
+        /// <param name="tunFd">TUN file descriptor from VpnService</param>
+        /// <param name="cancellationToken">Cancellation token</param>
+        /// <returns>Task that completes when the edge is connected or fails</returns>
+        public async Task<bool> StartAsync(N2nConfiguration config, int tunFd,
+            CancellationToken cancellationToken = default)
+        {
+            ThrowIfDisposed();
+
+            int result = Start(config, tunFd);
+            if (result != 0)
+            {
+                return false;
+            }
+
+            // Wait for connection or error
+            var tcs = new TaskCompletionSource<bool>();
+
+            void OnStatusChanged(object? sender, StatusChangedEventArgs e)
+            {
+                if (e.Status == N2nNative.N2nStatus.Connected)
+                {
+                    tcs.TrySetResult(true);
+                }
+                else if (e.Status == N2nNative.N2nStatus.Error ||
+                         e.Status == N2nNative.N2nStatus.Stopped)
+                {
+                    tcs.TrySetResult(false);
+                }
+            }
+
+            StatusChanged += OnStatusChanged;
+
+            try
+            {
+                using (cancellationToken.Register(() => tcs.TrySetCanceled()))
+                {
+                    return await tcs.Task;
+                }
+            }
+            finally
+            {
+                StatusChanged -= OnStatusChanged;
+            }
+        }
+
+        /// <summary>
+        /// Stops the edge client.
+        /// </summary>
+        /// <returns>0 on success, negative on error</returns>
+        public int Stop()
+        {
+            ThrowIfDisposed();
+            return N2nNative.n2n_android_stop();
+        }
+
+        /// <summary>
+        /// Stops the edge client asynchronously.
+        /// </summary>
+        /// <param name="cancellationToken">Cancellation token</param>
+        public async Task StopAsync(CancellationToken cancellationToken = default)
+        {
+            ThrowIfDisposed();
+
+            if (!IsRunning)
+            {
+                return;
+            }
+
+            var tcs = new TaskCompletionSource<bool>();
+
+            void OnStatusChanged(object? sender, StatusChangedEventArgs e)
+            {
+                if (e.Status == N2nNative.N2nStatus.Stopped)
+                {
+                    tcs.TrySetResult(true);
+                }
+            }
+
+            StatusChanged += OnStatusChanged;
+
+            try
+            {
+                Stop();
+
+                using (cancellationToken.Register(() => tcs.TrySetCanceled()))
+                {
+                    await tcs.Task;
+                }
+            }
+            finally
+            {
+                StatusChanged -= OnStatusChanged;
+            }
+        }
+
+        /// <summary>
+        /// Gets current statistics.
+        /// </summary>
+        public N2nStatistics GetStatistics()
+        {
+            ThrowIfDisposed();
+
+            var nativeStats = new N2nNative.N2nStats();
+            N2nNative.n2n_android_get_stats(ref nativeStats);
+
+            return new N2nStatistics
+            {
+                TxPackets = nativeStats.TxPackets,
+                RxPackets = nativeStats.RxPackets,
+                TxBytes = nativeStats.TxBytes,
+                RxBytes = nativeStats.RxBytes,
+                TxP2P = nativeStats.TxP2P,
+                RxP2P = nativeStats.RxP2P,
+                TxSupernode = nativeStats.TxSupernode,
+                RxSupernode = nativeStats.RxSupernode,
+                ConnectedPeers = nativeStats.ConnectedPeers,
+                Uptime = TimeSpan.FromSeconds(nativeStats.UptimeSeconds)
+            };
+        }
+
+        /// <summary>
+        /// Sets the log level.
+        /// </summary>
+        /// <param name="level">Log level (0=error only, 4=debug)</param>
+        public void SetLogLevel(int level)
+        {
+            N2nNative.n2n_android_set_log_level(level);
+        }
+
+        /// <summary>
+        /// Gets the UDP socket file descriptor.
+        /// This should be protected from the VPN using VpnService.Protect() to avoid routing loops.
+        /// </summary>
+        /// <returns>Socket file descriptor, or -1 if not running</returns>
+        public int GetSocket()
+        {
+            return N2nNative.n2n_android_get_socket();
+        }
+
+        #endregion
+
+        #region Native Callbacks
+
+        private void OnNativeStatusCallback(N2nNative.N2nStatus status, IntPtr userData)
+        {
+            StatusChanged?.Invoke(this, new StatusChangedEventArgs(status));
+        }
+
+        private void OnNativeErrorCallback(int errorCode, IntPtr errorMessage, IntPtr userData)
+        {
+            string message = errorMessage != IntPtr.Zero
+                ? Marshal.PtrToStringAnsi(errorMessage) ?? "Unknown error"
+                : "Unknown error";
+
+            ErrorOccurred?.Invoke(this, new ErrorEventArgs(errorCode, message));
+        }
+
+        private void OnNativeLogCallback(int level, IntPtr message, IntPtr userData)
+        {
+            string logMessage = message != IntPtr.Zero
+                ? Marshal.PtrToStringAnsi(message) ?? string.Empty
+                : string.Empty;
+
+            LogReceived?.Invoke(this, new LogEventArgs(level, logMessage));
+        }
+
+        private void OnNativeSocketCallback(int socketFd, IntPtr userData)
+        {
+            SocketCreated?.Invoke(this, new SocketCreatedEventArgs(socketFd));
+        }
+
+        #endregion
+
+        #region IDisposable
+
+        private void ThrowIfDisposed()
+        {
+            if (_disposed)
+            {
+                throw new ObjectDisposedException(nameof(N2nEdge));
+            }
+        }
+
+        protected virtual void Dispose(bool disposing)
+        {
+            if (_disposed) return;
+
+            if (disposing)
+            {
+                // Stop if running
+                if (IsRunning)
+                {
+                    try { Stop(); } catch { /* Ignore errors during dispose */ }
+                }
+            }
+
+            // Clear callback delegates (native code handles null safely now)
+            _statusCallbackDelegate = null;
+            _errorCallbackDelegate = null;
+            _logCallbackDelegate = null;
+            _socketCallbackDelegate = null;
+
+            // Cleanup native library
+            if (_initialized)
+            {
+                N2nNative.n2n_android_cleanup();
+                _initialized = false;
+            }
+
+            _disposed = true;
+        }
+
+        public void Dispose()
+        {
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        #endregion
+    }
+
+    #region Event Args Classes
+
+    /// <summary>
+    /// Event arguments for status changes.
+    /// </summary>
+    public class StatusChangedEventArgs : EventArgs
+    {
+        public N2nNative.N2nStatus Status { get; }
+
+        public StatusChangedEventArgs(N2nNative.N2nStatus status)
+        {
+            Status = status;
+        }
+    }
+
+    /// <summary>
+    /// Event arguments for errors.
+    /// </summary>
+    public class ErrorEventArgs : EventArgs
+    {
+        public int ErrorCode { get; }
+        public string Message { get; }
+
+        public ErrorEventArgs(int errorCode, string message)
+        {
+            ErrorCode = errorCode;
+            Message = message;
+        }
+    }
+
+    /// <summary>
+    /// Event arguments for log messages.
+    /// </summary>
+    public class LogEventArgs : EventArgs
+    {
+        public int Level { get; }
+        public string Message { get; }
+
+        public LogEventArgs(int level, string message)
+        {
+            Level = level;
+            Message = message;
+        }
+    }
+
+    /// <summary>
+    /// Event arguments for socket creation.
+    /// </summary>
+    public class SocketCreatedEventArgs : EventArgs
+    {
+        /// <summary>
+        /// The file descriptor of the newly created socket.
+        /// On Android, this socket MUST be protected using VpnService.Protect() to avoid routing loops.
+        /// </summary>
+        public int SocketFd { get; }
+
+        public SocketCreatedEventArgs(int socketFd)
+        {
+            SocketFd = socketFd;
+        }
+    }
+
+    #endregion
+
+    #region Statistics Class
+
+    /// <summary>
+    /// Runtime statistics for the edge client.
+    /// </summary>
+    public class N2nStatistics
+    {
+        public ulong TxPackets { get; set; }
+        public ulong RxPackets { get; set; }
+        public ulong TxBytes { get; set; }
+        public ulong RxBytes { get; set; }
+        public uint TxP2P { get; set; }
+        public uint RxP2P { get; set; }
+        public uint TxSupernode { get; set; }
+        public uint RxSupernode { get; set; }
+        public uint ConnectedPeers { get; set; }
+        public TimeSpan Uptime { get; set; }
+
+        public override string ToString()
+        {
+            return $"Packets: TX={TxPackets}, RX={RxPackets} | " +
+                   $"Bytes: TX={TxBytes}, RX={RxBytes} | " +
+                   $"Peers: {ConnectedPeers} | " +
+                   $"Uptime: {Uptime}";
+        }
+    }
+
+    #endregion
+}

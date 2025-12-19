@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net9.0-android</TargetFramework>
+    <UseMaui>true</UseMaui>
+    <SupportedOSPlatformVersion>21</SupportedOSPlatformVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsTrimmable>true</IsTrimmable>
+
+    <!-- Package metadata -->
+    <PackageId>N2nBindings</PackageId>
+    <Version>2.2.0</Version>
+    <Authors>NakanoMiku13</Authors>
+    <Description>N2N VPN client bindings for .NET MAUI Android applications. Provides a clean P/Invoke interface to the native n2n library.</Description>
+    <PackageTags>n2n;vpn;p2p;maui;android;networking</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/NakanoMiku13/n2n-android</RepositoryUrl>
+
+    <!-- Include symbols for debugging -->
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <DevelopmentDependency>false</DevelopmentDependency>
+
+    <!-- Allow unsafe code for P/Invoke -->
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <!-- Dependencies -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Maui.Essentials" Version="$(MauiVersion)" />
+    <PackageReference Include="Microsoft.Maui.Controls" Version="9.0.51" />
+  </ItemGroup>
+
+  <!--
+    Native library inclusion
+    The libn2n_android.so files are built from: https://github.com/NakanoMiku13/n2n-android
+  -->
+  <ItemGroup>
+    <AndroidNativeLibrary Include="lib\arm64-v8a\libn2n_android.so" Abi="arm64-v8a" />
+    <AndroidNativeLibrary Include="lib\armeabi-v7a\libn2n_android.so" Abi="armeabi-v7a" />
+    <AndroidNativeLibrary Include="lib\x86\libn2n_android.so" Abi="x86" />
+    <AndroidNativeLibrary Include="lib\x86_64\libn2n_android.so" Abi="x86_64" />
+  </ItemGroup>
+
+</Project>
