@@ -1,6 +1,6 @@
 # N2nBindings - N2N VPN Client for .NET MAUI Android
 
-**Version:** 2.2.0
+**Version:** 2.3.0
 **Last Updated:** December 2024
 **.NET Version:** 9.0
 
@@ -290,16 +290,24 @@ cp -r output/lib/* /path/to/N2nBindings/lib/
 | `SecretKey` | string | "" | Encryption password |
 | `Supernode` | string | Required | Supernode address "host:port" |
 | `Supernode2` | string? | null | Backup supernode |
-| `IpAddress` | string | Required | Local VPN IP address |
+| `IpAddress` | string | Required* | Local VPN IP address (*not required for Auto IP mode) |
 | `Netmask` | string | "255.255.255.0" | Network mask |
 | `MacAddress` | string? | Auto | Virtual MAC address |
 | `Mtu` | int | 1400 | Maximum transmission unit |
 | `LocalPort` | int | 0 (auto) | Local UDP port |
 | `Encryption` | enum | Twofish | Encryption algorithm |
+| `IpMode` | enum | Static | IP assignment mode (Static or Auto) |
 | `AllowP2P` | bool | true | Enable peer-to-peer |
 | `AllowRouting` | bool | false | Accept routed packets |
 | `HeaderEncryption` | bool | false | Encrypt packet headers |
 | `Compression` | bool | false | Enable compression |
+
+### IP Mode Options
+
+| Value | Description |
+|-------|-------------|
+| `Static` | Use the `IpAddress` property (user-defined). Default mode. |
+| `Auto` | Request IP address automatically from supernode. Use `RequestIpAsync()` before starting. |
 
 ### Encryption Options
 
@@ -358,6 +366,12 @@ N2nStatistics GetStatistics();
 
 // Set log level (0-4)
 void SetLogLevel(int level);
+
+// Request IP from supernode (auto IP mode)
+Task<(string IpAddress, string Netmask)> RequestIpAsync(N2nConfiguration config, CancellationToken ct = default);
+
+// Get last assigned IP (auto IP mode)
+bool GetAssignedIp(out string? ipAddress, out string? netmask);
 ```
 
 #### Events
@@ -371,6 +385,12 @@ event EventHandler<ErrorEventArgs> ErrorOccurred;
 
 // Log message received
 event EventHandler<LogEventArgs> LogReceived;
+
+// Socket created (protect with VpnService.Protect())
+event EventHandler<SocketCreatedEventArgs> SocketCreated;
+
+// IP assigned by supernode (auto IP mode)
+event EventHandler<IpAssignedEventArgs> IpAssigned;
 ```
 
 ### N2nVpnService Static Methods
@@ -399,22 +419,18 @@ static event EventHandler<N2nNative.N2nStatus> StatusChanged;
 
 ## Usage Examples
 
-### Basic Connection
+### Basic Connection (Static IP)
 
 ```csharp
 using N2nBindings;
 
-// Create configuration
-var config = new N2nConfiguration
-{
-    Community = "mynetwork",
-    SecretKey = "mysecretpassword",
-    Supernode = "supernode.example.com:7654",
-    IpAddress = "10.0.0.100",
-    Netmask = "255.255.255.0",
-    Encryption = N2nNative.N2nEncryption.Twofish,
-    AllowP2P = true
-};
+// Create configuration with static IP
+var config = N2nConfiguration.Create(
+    community: "mynetwork",
+    supernode: "supernode.example.com:7654",
+    ipAddress: "10.0.0.100",
+    secretKey: "mysecretpassword"
+);
 
 // Validate
 var error = config.Validate();
@@ -427,6 +443,42 @@ if (error != null)
 // Start via VpnService
 var intent = N2nVpnService.CreateStartIntent(context, config);
 context.StartService(intent);
+```
+
+### Auto IP Mode (DHCP-like)
+
+```csharp
+using N2nBindings;
+
+// Create configuration for auto IP assignment
+var config = N2nConfiguration.CreateAutoIp(
+    community: "mynetwork",
+    supernode: "supernode.example.com:7654",
+    secretKey: "mysecretpassword"
+);
+
+// Create edge instance
+using var edge = new N2nEdge();
+
+// Handle socket creation for VPN protection
+edge.SocketCreated += (s, e) =>
+{
+    // IMPORTANT: Protect the socket from VPN routing
+    vpnService.Protect(e.SocketFd);
+};
+
+// Request IP from supernode
+var (assignedIp, assignedNetmask) = await edge.RequestIpAsync(config);
+
+Console.WriteLine($"Assigned IP: {assignedIp}/{assignedNetmask}");
+
+// Update config with assigned IP
+config.IpAddress = assignedIp;
+config.Netmask = assignedNetmask;
+
+// Now create VPN interface with the assigned IP and start edge
+// ... VpnService.Builder setup with assignedIp ...
+await edge.StartAsync(config, tunFd);
 ```
 
 ### Using N2nEdge Directly
@@ -762,6 +814,35 @@ Test on both ARM64 and ARM32 devices/emulators:
 ---
 
 ## Changelog
+
+### v2.3.0 (December 2024)
+
+**New Features:**
+- **Auto IP Mode:** Added support for automatic IP assignment from supernode (DHCP-like)
+  - New `IpMode` property in `N2nConfiguration` (Static or Auto)
+  - New `RequestIpAsync()` method to request IP from supernode
+  - New `GetAssignedIp()` method to retrieve assigned IP
+  - New `IpAssigned` event for async IP assignment notification
+  - New factory method `N2nConfiguration.CreateAutoIp()` for quick setup
+
+**API Additions:**
+- `N2nNative.N2nIpMode` enum (Static=0, Auto=1)
+- `N2nNative.IpAssignedCallback` delegate
+- `N2nNative.n2n_android_request_ip()` P/Invoke
+- `N2nNative.n2n_android_set_ip_assigned_callback()` P/Invoke
+- `N2nNative.n2n_android_get_assigned_ip()` P/Invoke
+- `N2nEdge.IpAssigned` event
+- `N2nEdge.RequestIpAsync()` method
+- `N2nEdge.GetAssignedIp()` method
+
+**Usage:**
+```csharp
+// Auto IP mode
+var config = N2nConfiguration.CreateAutoIp("community", "supernode:7654", "secret");
+var (ip, netmask) = await edge.RequestIpAsync(config);
+config.IpAddress = ip;
+await edge.StartAsync(config, tunFd);
+```
 
 ### v2.2.0 (December 2024)
 

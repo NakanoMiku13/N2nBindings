@@ -50,9 +50,9 @@ namespace N2nBindings
 
         /// <summary>
         /// Local IP address for this edge node.
-        /// Required. Must be a valid IPv4 address.
+        /// Required for Static IP mode. Must be a valid IPv4 address.
+        /// For Auto IP mode, this can be empty and will be filled after RequestIpAsync() succeeds.
         /// </summary>
-        [Required(ErrorMessage = "IP address is required")]
         public string IpAddress { get; set; } = string.Empty;
 
         /// <summary>
@@ -91,6 +91,14 @@ namespace N2nBindings
         /// Default: Twofish
         /// </summary>
         public N2nNative.N2nEncryption Encryption { get; set; } = N2nNative.N2nEncryption.Twofish;
+
+        /// <summary>
+        /// IP address assignment mode.
+        /// Static: Use the IpAddress property (user-defined).
+        /// Auto: Request IP from supernode using RequestIpAsync().
+        /// Default: Static
+        /// </summary>
+        public N2nNative.N2nIpMode IpMode { get; set; } = N2nNative.N2nIpMode.Static;
 
         #endregion
 
@@ -163,11 +171,22 @@ namespace N2nBindings
             if (!string.IsNullOrEmpty(Supernode2) && !IsValidSupernodeAddress(Supernode2))
                 return "Supernode2 address must be in format 'host:port'";
 
-            if (string.IsNullOrWhiteSpace(IpAddress))
-                return "IP address is required";
+            // IP address validation depends on mode
+            if (IpMode == N2nNative.N2nIpMode.Static)
+            {
+                if (string.IsNullOrWhiteSpace(IpAddress))
+                    return "IP address is required for Static IP mode";
 
-            if (!IsValidIpAddress(IpAddress))
-                return "IP address is not valid";
+                if (!IsValidIpAddress(IpAddress))
+                    return "IP address is not valid";
+            }
+            else if (IpMode == N2nNative.N2nIpMode.Auto)
+            {
+                // In Auto mode, IP can be empty (will be assigned by supernode)
+                // If IP is provided, validate it
+                if (!string.IsNullOrWhiteSpace(IpAddress) && !IsValidIpAddress(IpAddress))
+                    return "IP address is not valid";
+            }
 
             if (!IsValidIpAddress(Netmask))
                 return "Netmask is not valid";
@@ -232,6 +251,7 @@ namespace N2nBindings
                 Mtu = Mtu,
                 LocalPort = LocalPort,
                 Encryption = Encryption,
+                IpMode = IpMode,
                 AllowP2P = AllowP2P,
                 AllowRouting = AllowRouting,
                 HeaderEncryption = HeaderEncryption,
@@ -256,7 +276,7 @@ namespace N2nBindings
         }
 
         /// <summary>
-        /// Creates a minimal configuration with the required fields.
+        /// Creates a minimal configuration with the required fields (static IP mode).
         /// </summary>
         public static N2nConfiguration Create(
             string community,
@@ -269,7 +289,26 @@ namespace N2nBindings
                 Community = community,
                 Supernode = supernode,
                 IpAddress = ipAddress,
-                SecretKey = secretKey ?? string.Empty
+                SecretKey = secretKey ?? string.Empty,
+                IpMode = N2nNative.N2nIpMode.Static
+            };
+        }
+
+        /// <summary>
+        /// Creates a configuration for automatic IP assignment from supernode.
+        /// Use RequestIpAsync() to get the IP before starting the edge.
+        /// </summary>
+        public static N2nConfiguration CreateAutoIp(
+            string community,
+            string supernode,
+            string? secretKey = null)
+        {
+            return new N2nConfiguration
+            {
+                Community = community,
+                Supernode = supernode,
+                SecretKey = secretKey ?? string.Empty,
+                IpMode = N2nNative.N2nIpMode.Auto
             };
         }
 

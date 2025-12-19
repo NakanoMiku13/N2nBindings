@@ -19,6 +19,7 @@ namespace N2nBindings
         private N2nNative.ErrorCallback? _errorCallbackDelegate;
         private N2nNative.LogCallback? _logCallbackDelegate;
         private N2nNative.SocketCallback? _socketCallbackDelegate;
+        private N2nNative.IpAssignedCallback? _ipAssignedCallbackDelegate;
 
         #endregion
 
@@ -45,6 +46,12 @@ namespace N2nBindings
         /// This event may be raised multiple times during a session (e.g., on supernode reconnection).
         /// </summary>
         public event EventHandler<SocketCreatedEventArgs>? SocketCreated;
+
+        /// <summary>
+        /// Raised when an IP address has been assigned by the supernode (auto IP mode).
+        /// Use this to configure the VPN interface with the assigned IP before calling StartAsync().
+        /// </summary>
+        public event EventHandler<IpAssignedEventArgs>? IpAssigned;
 
         #endregion
 
@@ -122,11 +129,13 @@ namespace N2nBindings
             _errorCallbackDelegate = OnNativeErrorCallback;
             _logCallbackDelegate = OnNativeLogCallback;
             _socketCallbackDelegate = OnNativeSocketCallback;
+            _ipAssignedCallbackDelegate = OnNativeIpAssignedCallback;
 
             N2nNative.n2n_android_set_status_callback(_statusCallbackDelegate, IntPtr.Zero);
             N2nNative.n2n_android_set_error_callback(_errorCallbackDelegate, IntPtr.Zero);
             N2nNative.n2n_android_set_log_callback(_logCallbackDelegate, IntPtr.Zero);
             N2nNative.n2n_android_set_socket_callback(_socketCallbackDelegate, IntPtr.Zero);
+            N2nNative.n2n_android_set_ip_assigned_callback(_ipAssignedCallbackDelegate, IntPtr.Zero);
         }
 
         #endregion
@@ -301,6 +310,73 @@ namespace N2nBindings
             return N2nNative.n2n_android_get_socket();
         }
 
+        /// <summary>
+        /// Requests an IP address from the supernode (auto IP mode).
+        /// This method connects to the supernode to request an automatic IP assignment.
+        /// The IpAssigned event will be raised when the IP is assigned.
+        /// </summary>
+        /// <param name="config">Configuration with IpMode set to Auto</param>
+        /// <param name="cancellationToken">Cancellation token</param>
+        /// <returns>The assigned IP address and netmask</returns>
+        public async Task<(string IpAddress, string Netmask)> RequestIpAsync(
+            N2nConfiguration config,
+            CancellationToken cancellationToken = default)
+        {
+            ThrowIfDisposed();
+
+            if (config.IpMode != N2nNative.N2nIpMode.Auto)
+            {
+                throw new InvalidOperationException("RequestIpAsync requires IpMode to be Auto");
+            }
+
+            var tcs = new TaskCompletionSource<(string, string)>();
+
+            void OnIpAssigned(object? sender, IpAssignedEventArgs e)
+            {
+                tcs.TrySetResult((e.IpAddress, e.Netmask));
+            }
+
+            void OnError(object? sender, ErrorEventArgs e)
+            {
+                tcs.TrySetException(new InvalidOperationException($"Failed to get IP: {e.Message}"));
+            }
+
+            IpAssigned += OnIpAssigned;
+            ErrorOccurred += OnError;
+
+            try
+            {
+                var nativeConfig = config.ToNative();
+                int result = N2nNative.n2n_android_request_ip(ref nativeConfig);
+
+                if (result != 0)
+                {
+                    throw new InvalidOperationException($"Failed to request IP: error {result}, {LastError}");
+                }
+
+                using (cancellationToken.Register(() => tcs.TrySetCanceled()))
+                {
+                    return await tcs.Task;
+                }
+            }
+            finally
+            {
+                IpAssigned -= OnIpAssigned;
+                ErrorOccurred -= OnError;
+            }
+        }
+
+        /// <summary>
+        /// Gets the last assigned IP address (auto IP mode).
+        /// </summary>
+        /// <param name="ipAddress">The assigned IP address, or null if not assigned</param>
+        /// <param name="netmask">The assigned netmask, or null if not assigned</param>
+        /// <returns>true if an IP has been assigned, false otherwise</returns>
+        public bool GetAssignedIp(out string? ipAddress, out string? netmask)
+        {
+            return N2nNative.GetAssignedIp(out ipAddress, out netmask);
+        }
+
         #endregion
 
         #region Native Callbacks
@@ -333,6 +409,19 @@ namespace N2nBindings
             SocketCreated?.Invoke(this, new SocketCreatedEventArgs(socketFd));
         }
 
+        private void OnNativeIpAssignedCallback(IntPtr ipAddress, IntPtr netmask, IntPtr userData)
+        {
+            string ip = ipAddress != IntPtr.Zero
+                ? Marshal.PtrToStringAnsi(ipAddress) ?? string.Empty
+                : string.Empty;
+
+            string mask = netmask != IntPtr.Zero
+                ? Marshal.PtrToStringAnsi(netmask) ?? "255.255.255.0"
+                : "255.255.255.0";
+
+            IpAssigned?.Invoke(this, new IpAssignedEventArgs(ip, mask));
+        }
+
         #endregion
 
         #region IDisposable
@@ -363,6 +452,7 @@ namespace N2nBindings
             _errorCallbackDelegate = null;
             _logCallbackDelegate = null;
             _socketCallbackDelegate = null;
+            _ipAssignedCallbackDelegate = null;
 
             // Cleanup native library
             if (_initialized)
@@ -442,6 +532,28 @@ namespace N2nBindings
         public SocketCreatedEventArgs(int socketFd)
         {
             SocketFd = socketFd;
+        }
+    }
+
+    /// <summary>
+    /// Event arguments for IP address assignment (auto IP mode).
+    /// </summary>
+    public class IpAssignedEventArgs : EventArgs
+    {
+        /// <summary>
+        /// The assigned IP address (e.g., "10.128.0.5").
+        /// </summary>
+        public string IpAddress { get; }
+
+        /// <summary>
+        /// The assigned network mask (e.g., "255.255.255.0").
+        /// </summary>
+        public string Netmask { get; }
+
+        public IpAssignedEventArgs(string ipAddress, string netmask)
+        {
+            IpAddress = ipAddress;
+            Netmask = netmask;
         }
     }
 
