@@ -38,6 +38,7 @@ namespace N2nBindings
         public const string ExtraNetmask = "n2n.extra.NETMASK";
         public const string ExtraMtu = "n2n.extra.MTU";
         public const string ExtraEncryption = "n2n.extra.ENCRYPTION";
+        public const string ExtraIpMode = "n2n.extra.IP_MODE";
 
         #endregion
 
@@ -121,6 +122,9 @@ namespace N2nBindings
 
         #region VPN Control
 
+        // Timeout for requesting IP from supernode (30 seconds)
+        private const int AutoIpTimeoutMs = 30000;
+
         private void StartVpn(Intent? intent)
         {
             if (_isRunning)
@@ -128,19 +132,46 @@ namespace N2nBindings
                 return;
             }
 
+            // Run the async startup in a separate task
+            Task.Run(async () => await StartVpnAsync(intent));
+        }
+
+        private async Task StartVpnAsync(Intent? intent)
+        {
             try
             {
                 // Extract configuration from intent
                 _config = ExtractConfiguration(intent);
 
-                Android.Util.Log.Info("N2N", $"StartVpn: Community={_config.Community}, Supernode={_config.Supernode}, IP={_config.IpAddress}, Encryption={_config.Encryption} ({(int)_config.Encryption})");
+                Android.Util.Log.Info("N2N", $"StartVpn: Community={_config.Community}, Supernode={_config.Supernode}, IP={_config.IpAddress}, IpMode={_config.IpMode}, Encryption={_config.Encryption} ({(int)_config.Encryption})");
 
-                var validationError = _config.Validate();
-                if (validationError != null)
+                // For Auto mode, we need to request IP first before validating
+                // (validation would fail with empty/placeholder IP)
+                if (_config.IpMode != N2nNative.N2nIpMode.Auto)
                 {
-                    OnError($"Invalid configuration: {validationError}");
-                    StopSelf();
-                    return;
+                    var validationError = _config.Validate();
+                    if (validationError != null)
+                    {
+                        OnError($"Invalid configuration: {validationError}");
+                        StopSelf();
+                        return;
+                    }
+                }
+                else
+                {
+                    // Validate required fields for Auto mode (community, supernode)
+                    if (string.IsNullOrWhiteSpace(_config.Community))
+                    {
+                        OnError("Community name is required");
+                        StopSelf();
+                        return;
+                    }
+                    if (string.IsNullOrWhiteSpace(_config.Supernode))
+                    {
+                        OnError("Supernode address is required");
+                        StopSelf();
+                        return;
+                    }
                 }
 
                 // Start foreground service
@@ -150,21 +181,66 @@ namespace N2nBindings
                 // Acquire wake locks to prevent Android from suspending the VPN
                 AcquireWakeLocks();
 
-                // Establish VPN interface
-                _vpnInterface = EstablishVpnInterface(_config);
-                if (_vpnInterface == null)
-                {
-                    OnError("Failed to establish VPN interface");
-                    StopSelf();
-                    return;
-                }
-
-                // Initialize and start edge
+                // Initialize edge (for callbacks)
                 _edge = new N2nEdge();
                 _edge.StatusChanged += OnEdgeStatusChanged;
                 _edge.ErrorOccurred += OnEdgeError;
                 _edge.LogReceived += OnEdgeLog;
                 _edge.SocketCreated += OnEdgeSocketCreated;
+
+                // For Auto IP mode, request IP from supernode FIRST
+                if (_config.IpMode == N2nNative.N2nIpMode.Auto)
+                {
+                    Android.Util.Log.Info("N2N", "Auto IP mode: Requesting IP from supernode...");
+                    UpdateNotification("Requesting IP from supernode...");
+
+                    try
+                    {
+                        using var cts = new CancellationTokenSource(AutoIpTimeoutMs);
+                        var (assignedIp, assignedNetmask) = await _edge.RequestIpAsync(_config, cts.Token);
+
+                        if (string.IsNullOrEmpty(assignedIp) || assignedIp == "0.0.0.0")
+                        {
+                            OnError("Failed to get valid IP from supernode");
+                            CleanupVpn();
+                            StopSelf();
+                            return;
+                        }
+
+                        Android.Util.Log.Info("N2N", $"Auto IP mode: Received IP={assignedIp}, Netmask={assignedNetmask}");
+
+                        // Update configuration with assigned IP
+                        _config.IpAddress = assignedIp;
+                        if (!string.IsNullOrEmpty(assignedNetmask))
+                        {
+                            _config.Netmask = assignedNetmask;
+                        }
+                    }
+                    catch (System.OperationCanceledException)
+                    {
+                        OnError($"Timeout waiting for IP assignment from supernode (>{AutoIpTimeoutMs / 1000}s)");
+                        CleanupVpn();
+                        StopSelf();
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        OnError($"Failed to request IP from supernode: {ex.Message}");
+                        CleanupVpn();
+                        StopSelf();
+                        return;
+                    }
+                }
+
+                // Now establish VPN interface with the actual IP (static or auto-assigned)
+                _vpnInterface = EstablishVpnInterface(_config);
+                if (_vpnInterface == null)
+                {
+                    OnError("Failed to establish VPN interface");
+                    CleanupVpn();
+                    StopSelf();
+                    return;
+                }
 
                 int fd = _vpnInterface.Fd;
                 int result = _edge.Start(_config, fd);
@@ -459,7 +535,8 @@ namespace N2nBindings
                 IpAddress = intent?.GetStringExtra(ExtraIpAddress) ?? "",
                 Netmask = intent?.GetStringExtra(ExtraNetmask) ?? "255.255.255.0",
                 Mtu = intent?.GetIntExtra(ExtraMtu, 1400) ?? 1400,
-                Encryption = (N2nNative.N2nEncryption)(intent?.GetIntExtra(ExtraEncryption, (int)N2nNative.N2nEncryption.Twofish) ?? (int)N2nNative.N2nEncryption.Twofish)
+                Encryption = (N2nNative.N2nEncryption)(intent?.GetIntExtra(ExtraEncryption, (int)N2nNative.N2nEncryption.Twofish) ?? (int)N2nNative.N2nEncryption.Twofish),
+                IpMode = (N2nNative.N2nIpMode)(intent?.GetIntExtra(ExtraIpMode, (int)N2nNative.N2nIpMode.Static) ?? (int)N2nNative.N2nIpMode.Static)
             };
 
             return config;
@@ -578,6 +655,7 @@ namespace N2nBindings
             intent.PutExtra(ExtraNetmask, config.Netmask);
             intent.PutExtra(ExtraMtu, config.Mtu);
             intent.PutExtra(ExtraEncryption, (int)config.Encryption);
+            intent.PutExtra(ExtraIpMode, (int)config.IpMode);
             return intent;
         }
 

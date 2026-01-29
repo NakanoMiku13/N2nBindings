@@ -311,13 +311,20 @@ namespace N2nBindings
         }
 
         /// <summary>
+        /// Default timeout for IP request from supernode (30 seconds).
+        /// </summary>
+        private const int DefaultIpRequestTimeoutMs = 30000;
+
+        /// <summary>
         /// Requests an IP address from the supernode (auto IP mode).
         /// This method connects to the supernode to request an automatic IP assignment.
         /// The IpAssigned event will be raised when the IP is assigned.
         /// </summary>
         /// <param name="config">Configuration with IpMode set to Auto</param>
-        /// <param name="cancellationToken">Cancellation token</param>
+        /// <param name="cancellationToken">Cancellation token (default timeout of 30 seconds if not provided)</param>
         /// <returns>The assigned IP address and netmask</returns>
+        /// <exception cref="OperationCanceledException">Thrown if the operation times out or is cancelled</exception>
+        /// <exception cref="InvalidOperationException">Thrown if IpMode is not Auto or if the request fails</exception>
         public async Task<(string IpAddress, string Netmask)> RequestIpAsync(
             N2nConfiguration config,
             CancellationToken cancellationToken = default)
@@ -344,6 +351,12 @@ namespace N2nBindings
             IpAssigned += OnIpAssigned;
             ErrorOccurred += OnError;
 
+            // Create a linked token with default timeout if no cancellation token provided
+            using var timeoutCts = new CancellationTokenSource(DefaultIpRequestTimeoutMs);
+            using var linkedCts = cancellationToken == default
+                ? timeoutCts
+                : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+
             try
             {
                 var nativeConfig = config.ToNative();
@@ -354,7 +367,7 @@ namespace N2nBindings
                     throw new InvalidOperationException($"Failed to request IP: error {result}, {LastError}");
                 }
 
-                using (cancellationToken.Register(() => tcs.TrySetCanceled()))
+                using (linkedCts.Token.Register(() => tcs.TrySetCanceled(linkedCts.Token)))
                 {
                     return await tcs.Task;
                 }
