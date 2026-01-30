@@ -47,7 +47,12 @@ namespace N2nBindings
         private N2nEdge? _edge;
         private ParcelFileDescriptor? _vpnInterface;
         private N2nConfiguration? _config;
-        private bool _isRunning;
+        private volatile bool _isRunning;
+        private volatile bool _isDestroyed;
+        private readonly object _vpnLock = new object();
+
+        // Handler for marshalling calls to main thread
+        private Handler? _mainHandler;
 
         // Wake locks to prevent Android from suspending the VPN
         private PowerManager.WakeLock? _wakeLock;
@@ -79,6 +84,9 @@ namespace N2nBindings
         public override void OnCreate()
         {
             base.OnCreate();
+            _isDestroyed = false;
+            // Create handler on main thread for safe Android API access
+            _mainHandler = new Handler(Looper.MainLooper!);
             CreateNotificationChannel();
         }
 
@@ -108,6 +116,9 @@ namespace N2nBindings
 
         public override void OnDestroy()
         {
+            // Mark as destroyed FIRST to prevent background threads from accessing Android objects
+            _isDestroyed = true;
+            _mainHandler = null;
             StopVpn();
             base.OnDestroy();
         }
@@ -132,14 +143,36 @@ namespace N2nBindings
                 return;
             }
 
-            // Run the async startup in a separate task
-            Task.Run(async () => await StartVpnAsync(intent));
+            // Run the async startup in a separate task with proper exception handling
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await StartVpnAsync(intent);
+                }
+                catch (Exception ex)
+                {
+                    OnError($"Unhandled exception in VPN startup: {ex.Message}");
+                    try
+                    {
+                        CleanupVpn();
+                        StopSelf();
+                    }
+                    catch
+                    {
+                        // Ignore cleanup errors
+                    }
+                }
+            });
         }
 
         private async Task StartVpnAsync(Intent? intent)
         {
             try
             {
+                // Check if service was destroyed before we started
+                if (_isDestroyed) return;
+
                 // Extract configuration from intent
                 _config = ExtractConfiguration(intent);
 
@@ -153,7 +186,7 @@ namespace N2nBindings
                     if (validationError != null)
                     {
                         OnError($"Invalid configuration: {validationError}");
-                        StopSelf();
+                        if (!_isDestroyed) StopSelf();
                         return;
                     }
                 }
@@ -163,20 +196,30 @@ namespace N2nBindings
                     if (string.IsNullOrWhiteSpace(_config.Community))
                     {
                         OnError("Community name is required");
-                        StopSelf();
+                        if (!_isDestroyed) StopSelf();
                         return;
                     }
                     if (string.IsNullOrWhiteSpace(_config.Supernode))
                     {
                         OnError("Supernode address is required");
-                        StopSelf();
+                        if (!_isDestroyed) StopSelf();
                         return;
                     }
                 }
 
+                // Check again before accessing Android APIs
+                if (_isDestroyed) return;
+
                 // Start foreground service
-                StartForeground(NotificationId, CreateNotification("Connecting..."));
+                var notification = CreateNotification("Connecting...");
+                if (notification != null && !_isDestroyed)
+                {
+                    StartForeground(NotificationId, notification);
+                }
                 UpdateStatus(N2nNative.N2nStatus.Starting);
+
+                // Check before acquiring wake locks
+                if (_isDestroyed) return;
 
                 // Acquire wake locks to prevent Android from suspending the VPN
                 AcquireWakeLocks();
@@ -265,91 +308,148 @@ namespace N2nBindings
 
         private void StopVpn()
         {
-            if (!_isRunning && _edge == null)
+            lock (_vpnLock)
             {
-                return;
-            }
+                if (!_isRunning && _edge == null)
+                {
+                    return;
+                }
 
-            try
-            {
-                UpdateStatus(N2nNative.N2nStatus.Disconnecting);
+                try
+                {
+                    UpdateStatus(N2nNative.N2nStatus.Disconnecting);
 
-                _edge?.Stop();
-                CleanupVpn();
+                    try
+                    {
+                        _edge?.Stop();
+                    }
+                    catch (Exception ex)
+                    {
+                        Android.Util.Log.Warn("N2N", $"Error stopping edge: {ex.Message}");
+                    }
 
-                UpdateStatus(N2nNative.N2nStatus.Stopped);
-            }
-            catch (Exception ex)
-            {
-                OnError($"Exception stopping VPN: {ex.Message}");
-            }
-            finally
-            {
-                _isRunning = false;
-                ReleaseWakeLocks();
-                StopForeground(StopForegroundFlags.Remove);
-                StopSelf();
+                    CleanupVpn();
+
+                    UpdateStatus(N2nNative.N2nStatus.Stopped);
+                }
+                catch (Exception ex)
+                {
+                    OnError($"Exception stopping VPN: {ex.Message}");
+                }
+                finally
+                {
+                    _isRunning = false;
+                    ReleaseWakeLocks();
+
+                    try
+                    {
+                        StopForeground(StopForegroundFlags.Remove);
+                    }
+                    catch (Exception ex)
+                    {
+                        Android.Util.Log.Warn("N2N", $"Error stopping foreground: {ex.Message}");
+                    }
+
+                    try
+                    {
+                        StopSelf();
+                    }
+                    catch (Exception ex)
+                    {
+                        Android.Util.Log.Warn("N2N", $"Error stopping self: {ex.Message}");
+                    }
+                }
             }
         }
 
         private void AcquireWakeLocks()
         {
+            if (_isDestroyed) return;
+
             try
             {
                 // CPU wake lock - keeps CPU running
-                if (_wakeLock == null)
+                if (_wakeLock == null && !_isDestroyed)
                 {
                     var powerManager = (PowerManager?)GetSystemService(PowerService);
-                    if (powerManager != null)
+                    if (powerManager != null && !_isDestroyed)
                     {
-                        _wakeLock = powerManager.NewWakeLock(WakeLockFlags.Partial, "N2N::VpnWakeLock");
-                        _wakeLock.SetReferenceCounted(false);
-                        _wakeLock.Acquire();
-                        Android.Util.Log.Info("N2N", "CPU WakeLock acquired");
+                        var wakeLock = powerManager.NewWakeLock(WakeLockFlags.Partial, "N2N::VpnWakeLock");
+                        if (wakeLock != null)
+                        {
+                            wakeLock.SetReferenceCounted(false);
+                            wakeLock.Acquire();
+                            _wakeLock = wakeLock;
+                            Android.Util.Log.Info("N2N", "CPU WakeLock acquired");
+                        }
                     }
                 }
 
                 // WiFi lock - keeps WiFi radio active (important for VPN over WiFi)
-                if (_wifiLock == null)
+                if (_wifiLock == null && !_isDestroyed)
                 {
                     var wifiManager = (WifiManager?)GetSystemService(WifiService);
-                    if (wifiManager != null)
+                    if (wifiManager != null && !_isDestroyed)
                     {
-                        _wifiLock = wifiManager.CreateWifiLock(WifiMode.FullHighPerf, "N2N::VpnWifiLock");
-                        _wifiLock.SetReferenceCounted(false);
-                        _wifiLock.Acquire();
-                        Android.Util.Log.Info("N2N", "WiFi lock acquired");
+                        var wifiLock = wifiManager.CreateWifiLock(WifiMode.FullHighPerf, "N2N::VpnWifiLock");
+                        if (wifiLock != null)
+                        {
+                            wifiLock.SetReferenceCounted(false);
+                            wifiLock.Acquire();
+                            _wifiLock = wifiLock;
+                            Android.Util.Log.Info("N2N", "WiFi lock acquired");
+                        }
                     }
                 }
             }
             catch (Exception ex)
             {
-                Android.Util.Log.Warn("N2N", $"Failed to acquire wake locks: {ex.Message}");
+                if (!_isDestroyed)
+                {
+                    Android.Util.Log.Warn("N2N", $"Failed to acquire wake locks: {ex.Message}");
+                }
             }
         }
 
         private void ReleaseWakeLocks()
         {
+            // Note: We still try to release locks even if destroyed, to prevent leaks
             try
             {
-                if (_wakeLock != null)
+                var wakeLock = _wakeLock;
+                _wakeLock = null;
+                if (wakeLock != null)
                 {
-                    if (_wakeLock.IsHeld)
+                    try
                     {
-                        _wakeLock.Release();
-                        Android.Util.Log.Info("N2N", "CPU WakeLock released");
+                        if (wakeLock.IsHeld)
+                        {
+                            wakeLock.Release();
+                            Android.Util.Log.Info("N2N", "CPU WakeLock released");
+                        }
                     }
-                    _wakeLock = null;
+                    catch
+                    {
+                        // Ignore - lock may already be invalid
+                    }
                 }
 
-                if (_wifiLock != null)
+                var wifiLock = _wifiLock;
+                _wifiLock = null;
+                if (wifiLock != null)
                 {
-                    if (_wifiLock.IsHeld)
+                    try
                     {
-                        _wifiLock.Release();
-                        Android.Util.Log.Info("N2N", "WiFi lock released");
+                        if (wifiLock.IsHeld)
+                        {
+                            wifiLock.Release();
+                            Android.Util.Log.Info("N2N", "WiFi lock released");
+                        }
                     }
-                    _wifiLock = null;
+                    catch
+                    {
+                        // Ignore - lock may already be invalid
+                    }
                 }
             }
             catch (Exception ex)
@@ -360,6 +460,9 @@ namespace N2nBindings
 
         private void OnEdgeSocketCreated(object? sender, SocketCreatedEventArgs e)
         {
+            // Early exit if service is destroyed - prevents Java Interop crashes
+            if (_isDestroyed) return;
+
             try
             {
                 int sock = e.SocketFd;
@@ -369,17 +472,23 @@ namespace N2nBindings
                     return;
                 }
 
+                // Check again before calling Protect (Android API)
+                if (_isDestroyed) return;
+
                 bool protected_ = Protect(sock);
                 Android.Util.Log.Info("N2N", $"Socket created callback: protected fd={sock}: {protected_}");
 
-                if (!protected_)
+                if (!protected_ && !_isDestroyed)
                 {
                     Android.Util.Log.Error("N2N", "Failed to protect n2n socket - VPN traffic may loop!");
                 }
             }
             catch (Exception ex)
             {
-                Android.Util.Log.Error("N2N", $"Exception in socket created callback: {ex.Message}");
+                if (!_isDestroyed)
+                {
+                    Android.Util.Log.Error("N2N", $"Exception in socket created callback: {ex.Message}");
+                }
             }
         }
 
@@ -544,54 +653,179 @@ namespace N2nBindings
 
         #endregion
 
+        #region Safe Main Thread Execution
+
+        /// <summary>
+        /// Safely runs an action on the main thread. Returns false if service is destroyed.
+        /// </summary>
+        private bool RunOnMainThreadSafe(Action action)
+        {
+            if (_isDestroyed)
+            {
+                return false;
+            }
+
+            var handler = _mainHandler;
+            if (handler == null)
+            {
+                return false;
+            }
+
+            try
+            {
+                // Check if we're already on the main thread
+                if (Looper.MainLooper == Looper.MyLooper())
+                {
+                    if (!_isDestroyed)
+                    {
+                        action();
+                    }
+                }
+                else
+                {
+                    handler.Post(() =>
+                    {
+                        if (!_isDestroyed)
+                        {
+                            try
+                            {
+                                action();
+                            }
+                            catch (Exception ex)
+                            {
+                                Android.Util.Log.Error("N2N", $"Exception in main thread action: {ex.Message}");
+                            }
+                        }
+                    });
+                }
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Error("N2N", $"Failed to run on main thread: {ex.Message}");
+                return false;
+            }
+        }
+
+        #endregion
+
         #region Notifications
 
         private void CreateNotificationChannel()
         {
-            if (Build.VERSION.SdkInt >= BuildVersionCodes.O)
+            // This is called from OnCreate which is always on main thread
+            if (_isDestroyed) return;
+
+            try
             {
-                var channel = new NotificationChannel(
-                    ChannelId,
-                    ChannelName,
-                    NotificationImportance.Default)  // Higher importance to keep service alive
+                if (Build.VERSION.SdkInt >= BuildVersionCodes.O)
                 {
-                    Description = "N2N VPN connection status",
-                    LockscreenVisibility = NotificationVisibility.Public
-                };
+                    var channel = new NotificationChannel(
+                        ChannelId,
+                        ChannelName,
+                        NotificationImportance.Default)  // Higher importance to keep service alive
+                    {
+                        Description = "N2N VPN connection status",
+                        LockscreenVisibility = NotificationVisibility.Public
+                    };
 
-                var notificationManager = GetSystemService(NotificationService) as NotificationManager;
-                notificationManager?.CreateNotificationChannel(channel);
+                    var notificationManager = GetSystemService(NotificationService) as NotificationManager;
+                    notificationManager?.CreateNotificationChannel(channel);
+                }
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Error("N2N", $"Failed to create notification channel: {ex.Message}");
             }
         }
 
-        private Notification CreateNotification(string status)
+        /// <summary>
+        /// Creates a notification. Must be called on main thread.
+        /// </summary>
+        private Notification? CreateNotificationInternal(string status)
         {
-            var builder = new Notification.Builder(this)
-                .SetContentTitle("N2N VPN")
-                .SetContentText(status)
-                .SetSmallIcon(Android.Resource.Drawable.SymDefAppIcon)
-                .SetOngoing(true)
-                .SetCategory(Notification.CategoryService)
-                .SetVisibility(NotificationVisibility.Public);
+            if (_isDestroyed) return null;
 
-            if (Build.VERSION.SdkInt >= BuildVersionCodes.O)
+            try
             {
-                builder.SetChannelId(ChannelId);
-            }
+                var builder = new Notification.Builder(this)
+                    .SetContentTitle("N2N VPN")
+                    .SetContentText(status)
+                    .SetSmallIcon(Android.Resource.Drawable.SymDefAppIcon)
+                    .SetOngoing(true)
+                    .SetCategory(Notification.CategoryService)
+                    .SetVisibility(NotificationVisibility.Public);
 
-            // Mark as foreground service notification
-            if (Build.VERSION.SdkInt >= BuildVersionCodes.S)
+                if (Build.VERSION.SdkInt >= BuildVersionCodes.O)
+                {
+                    builder.SetChannelId(ChannelId);
+                }
+
+                // Mark as foreground service notification
+                if (Build.VERSION.SdkInt >= BuildVersionCodes.S)
+                {
+                    builder.SetForegroundServiceBehavior((int)NotificationForegroundService.Immediate);
+                }
+
+                return builder.Build();
+            }
+            catch (Exception ex)
             {
-                builder.SetForegroundServiceBehavior((int)NotificationForegroundService.Immediate);
+                Android.Util.Log.Error("N2N", $"Failed to create notification: {ex.Message}");
+                return null;
             }
-
-            return builder.Build();
         }
 
+        /// <summary>
+        /// Creates a notification, safe to call from any thread.
+        /// </summary>
+        private Notification? CreateNotification(string status)
+        {
+            if (_isDestroyed) return null;
+
+            // If on main thread, create directly
+            if (Looper.MainLooper == Looper.MyLooper())
+            {
+                return CreateNotificationInternal(status);
+            }
+
+            // Otherwise we can't return the notification synchronously from another thread
+            // This method should only be called during startup which is on Task.Run
+            // For that case, we'll create it directly but with extra safety checks
+            try
+            {
+                return CreateNotificationInternal(status);
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Error("N2N", $"Failed to create notification from background: {ex.Message}");
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Updates the notification, safe to call from any thread.
+        /// </summary>
         private void UpdateNotification(string status)
         {
-            var notificationManager = GetSystemService(NotificationService) as NotificationManager;
-            notificationManager?.Notify(NotificationId, CreateNotification(status));
+            if (_isDestroyed) return;
+
+            RunOnMainThreadSafe(() =>
+            {
+                try
+                {
+                    var notification = CreateNotificationInternal(status);
+                    if (notification != null)
+                    {
+                        var notificationManager = GetSystemService(NotificationService) as NotificationManager;
+                        notificationManager?.Notify(NotificationId, notification);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Android.Util.Log.Error("N2N", $"Failed to update notification: {ex.Message}");
+                }
+            });
         }
 
         #endregion
@@ -600,41 +834,94 @@ namespace N2nBindings
 
         private void OnEdgeStatusChanged(object? sender, StatusChangedEventArgs e)
         {
-            UpdateStatus(e.Status);
+            // Early exit if service is destroyed - prevents Java Interop crashes
+            if (_isDestroyed) return;
 
-            string statusText = e.Status switch
+            try
             {
-                N2nNative.N2nStatus.Connecting => "Connecting...",
-                N2nNative.N2nStatus.Connected => "Connected",
-                N2nNative.N2nStatus.Disconnecting => "Disconnecting...",
-                N2nNative.N2nStatus.Error => "Error",
-                _ => "Unknown"
-            };
+                UpdateStatus(e.Status);
 
-            UpdateNotification(statusText);
+                // Check again after UpdateStatus in case service was destroyed
+                if (_isDestroyed) return;
+
+                string statusText = e.Status switch
+                {
+                    N2nNative.N2nStatus.Connecting => "Connecting...",
+                    N2nNative.N2nStatus.Connected => "Connected",
+                    N2nNative.N2nStatus.Disconnecting => "Disconnecting...",
+                    N2nNative.N2nStatus.Error => "Error",
+                    _ => "Unknown"
+                };
+
+                UpdateNotification(statusText);
+            }
+            catch (Exception ex)
+            {
+                if (!_isDestroyed)
+                {
+                    Android.Util.Log.Error("N2N", $"Exception in OnEdgeStatusChanged: {ex.Message}");
+                }
+            }
         }
 
         private void OnEdgeError(object? sender, ErrorEventArgs e)
         {
-            OnError(e.Message);
+            // Early exit if service is destroyed - prevents Java Interop crashes
+            if (_isDestroyed) return;
+
+            try
+            {
+                OnError(e.Message);
+            }
+            catch (Exception ex)
+            {
+                if (!_isDestroyed)
+                {
+                    Android.Util.Log.Error("N2N", $"Exception in OnEdgeError: {ex.Message}");
+                }
+            }
         }
 
         private void OnEdgeLog(object? sender, LogEventArgs e)
         {
-            // Log messages can be forwarded to Android logging
-            Android.Util.Log.Debug("N2N", e.Message);
+            // Early exit if service is destroyed - prevents Java Interop crashes
+            if (_isDestroyed) return;
+
+            try
+            {
+                // Log messages can be forwarded to Android logging
+                Android.Util.Log.Debug("N2N", e.Message);
+            }
+            catch
+            {
+                // Ignore logging errors
+            }
         }
 
         private static void UpdateStatus(N2nNative.N2nStatus status)
         {
             CurrentStatus = status;
-            StatusChanged?.Invoke(null, status);
+            try
+            {
+                StatusChanged?.Invoke(null, status);
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Error("N2N", $"Exception in StatusChanged handler: {ex.Message}");
+            }
         }
 
         private static void OnError(string message)
         {
             Android.Util.Log.Error("N2N", message);
-            ErrorOccurred?.Invoke(null, message);
+            try
+            {
+                ErrorOccurred?.Invoke(null, message);
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Error("N2N", $"Exception in ErrorOccurred handler: {ex.Message}");
+            }
         }
 
         #endregion
@@ -644,15 +931,24 @@ namespace N2nBindings
         /// <summary>
         /// Creates an intent to start the VPN service.
         /// </summary>
+        /// <param name="context">Android context</param>
+        /// <param name="config">VPN configuration</param>
+        /// <returns>Intent to start the service</returns>
+        /// <exception cref="ArgumentNullException">Thrown if context or config is null</exception>
         public static Intent CreateStartIntent(Context context, N2nConfiguration config)
         {
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+            if (config == null)
+                throw new ArgumentNullException(nameof(config));
+
             var intent = new Intent(context, typeof(N2nVpnService));
             intent.SetAction(ActionStart);
-            intent.PutExtra(ExtraCommunity, config.Community);
-            intent.PutExtra(ExtraSecretKey, config.SecretKey);
-            intent.PutExtra(ExtraSupernode, config.Supernode);
-            intent.PutExtra(ExtraIpAddress, config.IpAddress);
-            intent.PutExtra(ExtraNetmask, config.Netmask);
+            intent.PutExtra(ExtraCommunity, config.Community ?? string.Empty);
+            intent.PutExtra(ExtraSecretKey, config.SecretKey ?? string.Empty);
+            intent.PutExtra(ExtraSupernode, config.Supernode ?? string.Empty);
+            intent.PutExtra(ExtraIpAddress, config.IpAddress ?? string.Empty);
+            intent.PutExtra(ExtraNetmask, config.Netmask ?? "255.255.255.0");
             intent.PutExtra(ExtraMtu, config.Mtu);
             intent.PutExtra(ExtraEncryption, (int)config.Encryption);
             intent.PutExtra(ExtraIpMode, (int)config.IpMode);
@@ -662,8 +958,14 @@ namespace N2nBindings
         /// <summary>
         /// Creates an intent to stop the VPN service.
         /// </summary>
+        /// <param name="context">Android context</param>
+        /// <returns>Intent to stop the service</returns>
+        /// <exception cref="ArgumentNullException">Thrown if context is null</exception>
         public static Intent CreateStopIntent(Context context)
         {
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+
             var intent = new Intent(context, typeof(N2nVpnService));
             intent.SetAction(ActionStop);
             return intent;
@@ -672,34 +974,76 @@ namespace N2nBindings
         /// <summary>
         /// Checks if VPN permission is granted.
         /// </summary>
+        /// <param name="context">Android context</param>
+        /// <returns>True if permission is granted, false otherwise</returns>
+        /// <exception cref="ArgumentNullException">Thrown if context is null</exception>
         public static bool HasVpnPermission(Context context)
         {
-            var intent = VpnService.Prepare(context);
-            return intent == null;
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+
+            try
+            {
+                var intent = VpnService.Prepare(context);
+                return intent == null;
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Error("N2N", $"Error checking VPN permission: {ex.Message}");
+                return false;
+            }
         }
 
         /// <summary>
         /// Gets the intent to request VPN permission.
         /// Returns null if permission is already granted.
         /// </summary>
+        /// <param name="context">Android context</param>
+        /// <returns>Intent to request permission, or null if already granted</returns>
+        /// <exception cref="ArgumentNullException">Thrown if context is null</exception>
         public static Intent? GetVpnPermissionIntent(Context context)
         {
-            return VpnService.Prepare(context);
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+
+            try
+            {
+                return VpnService.Prepare(context);
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Error("N2N", $"Error getting VPN permission intent: {ex.Message}");
+                return null;
+            }
         }
 
         /// <summary>
         /// Checks if the app is exempt from battery optimization.
         /// Battery optimization can cause the VPN to be suspended.
         /// </summary>
+        /// <param name="context">Android context</param>
+        /// <returns>True if exempt, false otherwise</returns>
+        /// <exception cref="ArgumentNullException">Thrown if context is null</exception>
         public static bool IsIgnoringBatteryOptimizations(Context context)
         {
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+
             if (Build.VERSION.SdkInt < BuildVersionCodes.M)
             {
                 return true; // Not applicable before Android M
             }
 
-            var powerManager = (PowerManager?)context.GetSystemService(PowerService);
-            return powerManager?.IsIgnoringBatteryOptimizations(context.PackageName) ?? false;
+            try
+            {
+                var powerManager = (PowerManager?)context.GetSystemService(PowerService);
+                return powerManager?.IsIgnoringBatteryOptimizations(context.PackageName) ?? false;
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Error("N2N", $"Error checking battery optimization: {ex.Message}");
+                return false;
+            }
         }
 
         /// <summary>
@@ -707,21 +1051,35 @@ namespace N2nBindings
         /// Returns null if already exempt or not applicable.
         /// The user must grant this permission manually.
         /// </summary>
+        /// <param name="context">Android context</param>
+        /// <returns>Intent to request exemption, or null if not needed</returns>
+        /// <exception cref="ArgumentNullException">Thrown if context is null</exception>
         public static Intent? GetBatteryOptimizationIntent(Context context)
         {
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+
             if (Build.VERSION.SdkInt < BuildVersionCodes.M)
             {
                 return null; // Not applicable before Android M
             }
 
-            if (IsIgnoringBatteryOptimizations(context))
+            try
             {
-                return null; // Already exempt
-            }
+                if (IsIgnoringBatteryOptimizations(context))
+                {
+                    return null; // Already exempt
+                }
 
-            var intent = new Intent(Android.Provider.Settings.ActionRequestIgnoreBatteryOptimizations);
-            intent.SetData(Android.Net.Uri.Parse("package:" + context.PackageName));
-            return intent;
+                var intent = new Intent(Android.Provider.Settings.ActionRequestIgnoreBatteryOptimizations);
+                intent.SetData(Android.Net.Uri.Parse("package:" + context.PackageName));
+                return intent;
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Error("N2N", $"Error getting battery optimization intent: {ex.Message}");
+                return null;
+            }
         }
 
         #endregion

@@ -278,12 +278,33 @@ namespace N2nBindings
         /// <summary>
         /// Creates a minimal configuration with the required fields (static IP mode).
         /// </summary>
+        /// <param name="community">Community name (required)</param>
+        /// <param name="supernode">Supernode address in host:port format (required)</param>
+        /// <param name="ipAddress">Local IP address (required for static mode)</param>
+        /// <param name="secretKey">Encryption key (optional)</param>
+        /// <returns>Configuration instance</returns>
+        /// <exception cref="ArgumentNullException">Thrown if required parameters are null</exception>
+        /// <exception cref="ArgumentException">Thrown if required parameters are empty or whitespace</exception>
         public static N2nConfiguration Create(
             string community,
             string supernode,
             string ipAddress,
             string? secretKey = null)
         {
+            if (community == null)
+                throw new ArgumentNullException(nameof(community));
+            if (supernode == null)
+                throw new ArgumentNullException(nameof(supernode));
+            if (ipAddress == null)
+                throw new ArgumentNullException(nameof(ipAddress));
+
+            if (string.IsNullOrWhiteSpace(community))
+                throw new ArgumentException("Community name cannot be empty", nameof(community));
+            if (string.IsNullOrWhiteSpace(supernode))
+                throw new ArgumentException("Supernode address cannot be empty", nameof(supernode));
+            if (string.IsNullOrWhiteSpace(ipAddress))
+                throw new ArgumentException("IP address cannot be empty for static IP mode", nameof(ipAddress));
+
             return new N2nConfiguration
             {
                 Community = community,
@@ -298,11 +319,27 @@ namespace N2nBindings
         /// Creates a configuration for automatic IP assignment from supernode.
         /// Use RequestIpAsync() to get the IP before starting the edge.
         /// </summary>
+        /// <param name="community">Community name (required)</param>
+        /// <param name="supernode">Supernode address in host:port format (required)</param>
+        /// <param name="secretKey">Encryption key (optional)</param>
+        /// <returns>Configuration instance</returns>
+        /// <exception cref="ArgumentNullException">Thrown if required parameters are null</exception>
+        /// <exception cref="ArgumentException">Thrown if required parameters are empty or whitespace</exception>
         public static N2nConfiguration CreateAutoIp(
             string community,
             string supernode,
             string? secretKey = null)
         {
+            if (community == null)
+                throw new ArgumentNullException(nameof(community));
+            if (supernode == null)
+                throw new ArgumentNullException(nameof(supernode));
+
+            if (string.IsNullOrWhiteSpace(community))
+                throw new ArgumentException("Community name cannot be empty", nameof(community));
+            if (string.IsNullOrWhiteSpace(supernode))
+                throw new ArgumentException("Supernode address cannot be empty", nameof(supernode));
+
             return new N2nConfiguration
             {
                 Community = community,

@@ -13,8 +13,9 @@ namespace N2nBindings
     {
         #region Fields
 
-        private bool _disposed;
-        private bool _initialized;
+        private volatile bool _disposed;
+        private volatile bool _initialized;
+        private readonly object _initLock = new object();
         private N2nNative.StatusCallback? _statusCallbackDelegate;
         private N2nNative.ErrorCallback? _errorCallbackDelegate;
         private N2nNative.LogCallback? _logCallbackDelegate;
@@ -110,16 +111,21 @@ namespace N2nBindings
         {
             if (_initialized) return;
 
-            int result = N2nNative.n2n_android_init();
-            if (result != 0)
+            lock (_initLock)
             {
-                throw new InvalidOperationException($"Failed to initialize n2n library: error {result}");
+                if (_initialized) return;
+
+                int result = N2nNative.n2n_android_init();
+                if (result != 0)
+                {
+                    throw new InvalidOperationException($"Failed to initialize n2n library: error {result}");
+                }
+
+                // Set up callbacks
+                SetupCallbacks();
+
+                _initialized = true;
             }
-
-            // Set up callbacks
-            SetupCallbacks();
-
-            _initialized = true;
         }
 
         private void SetupCallbacks()
@@ -297,6 +303,7 @@ namespace N2nBindings
         /// <param name="level">Log level (0=error only, 4=debug)</param>
         public void SetLogLevel(int level)
         {
+            ThrowIfDisposed();
             N2nNative.n2n_android_set_log_level(level);
         }
 
@@ -307,6 +314,7 @@ namespace N2nBindings
         /// <returns>Socket file descriptor, or -1 if not running</returns>
         public int GetSocket()
         {
+            ThrowIfDisposed();
             return N2nNative.n2n_android_get_socket();
         }
 
@@ -396,43 +404,78 @@ namespace N2nBindings
 
         private void OnNativeStatusCallback(N2nNative.N2nStatus status, IntPtr userData)
         {
-            StatusChanged?.Invoke(this, new StatusChangedEventArgs(status));
+            try
+            {
+                StatusChanged?.Invoke(this, new StatusChangedEventArgs(status));
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"N2nEdge: Exception in StatusChanged handler: {ex.Message}");
+            }
         }
 
         private void OnNativeErrorCallback(int errorCode, IntPtr errorMessage, IntPtr userData)
         {
-            string message = errorMessage != IntPtr.Zero
-                ? Marshal.PtrToStringAnsi(errorMessage) ?? "Unknown error"
-                : "Unknown error";
+            try
+            {
+                string message = errorMessage != IntPtr.Zero
+                    ? Marshal.PtrToStringAnsi(errorMessage) ?? "Unknown error"
+                    : "Unknown error";
 
-            ErrorOccurred?.Invoke(this, new ErrorEventArgs(errorCode, message));
+                ErrorOccurred?.Invoke(this, new ErrorEventArgs(errorCode, message));
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"N2nEdge: Exception in ErrorOccurred handler: {ex.Message}");
+            }
         }
 
         private void OnNativeLogCallback(int level, IntPtr message, IntPtr userData)
         {
-            string logMessage = message != IntPtr.Zero
-                ? Marshal.PtrToStringAnsi(message) ?? string.Empty
-                : string.Empty;
+            try
+            {
+                string logMessage = message != IntPtr.Zero
+                    ? Marshal.PtrToStringAnsi(message) ?? string.Empty
+                    : string.Empty;
 
-            LogReceived?.Invoke(this, new LogEventArgs(level, logMessage));
+                LogReceived?.Invoke(this, new LogEventArgs(level, logMessage));
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"N2nEdge: Exception in LogReceived handler: {ex.Message}");
+            }
         }
 
         private void OnNativeSocketCallback(int socketFd, IntPtr userData)
         {
-            SocketCreated?.Invoke(this, new SocketCreatedEventArgs(socketFd));
+            try
+            {
+                SocketCreated?.Invoke(this, new SocketCreatedEventArgs(socketFd));
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"N2nEdge: Exception in SocketCreated handler: {ex.Message}");
+            }
         }
 
         private void OnNativeIpAssignedCallback(IntPtr ipAddress, IntPtr netmask, IntPtr userData)
         {
-            string ip = ipAddress != IntPtr.Zero
-                ? Marshal.PtrToStringAnsi(ipAddress) ?? string.Empty
-                : string.Empty;
+            try
+            {
+                string ip = ipAddress != IntPtr.Zero
+                    ? Marshal.PtrToStringAnsi(ipAddress) ?? string.Empty
+                    : string.Empty;
 
-            string mask = netmask != IntPtr.Zero
-                ? Marshal.PtrToStringAnsi(netmask) ?? "255.255.255.0"
-                : "255.255.255.0";
+                string mask = netmask != IntPtr.Zero
+                    ? Marshal.PtrToStringAnsi(netmask) ?? "255.255.255.0"
+                    : "255.255.255.0";
 
-            IpAssigned?.Invoke(this, new IpAssignedEventArgs(ip, mask));
+                IpAssigned?.Invoke(this, new IpAssignedEventArgs(ip, mask));
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"N2nEdge: Exception in IpAssigned handler: {ex.Message}");
+            }
         }
 
         #endregion
@@ -451,30 +494,67 @@ namespace N2nBindings
         {
             if (_disposed) return;
 
-            if (disposing)
+            lock (_initLock)
             {
-                // Stop if running
-                if (IsRunning)
+                if (_disposed) return;
+
+                if (disposing)
                 {
-                    try { Stop(); } catch { /* Ignore errors during dispose */ }
+                    // Stop if running - check _initialized to avoid calling native code unnecessarily
+                    if (_initialized)
+                    {
+                        try
+                        {
+                            if (N2nNative.n2n_android_is_running())
+                            {
+                                N2nNative.n2n_android_stop();
+                            }
+                        }
+                        catch
+                        {
+                            // Ignore errors during dispose
+                        }
+                    }
                 }
+
+                // Clear native callbacks BEFORE nulling delegates to prevent race conditions
+                if (_initialized)
+                {
+                    try
+                    {
+                        N2nNative.n2n_android_set_status_callback(null!, IntPtr.Zero);
+                        N2nNative.n2n_android_set_error_callback(null!, IntPtr.Zero);
+                        N2nNative.n2n_android_set_log_callback(null!, IntPtr.Zero);
+                        N2nNative.n2n_android_set_socket_callback(null!, IntPtr.Zero);
+                        N2nNative.n2n_android_set_ip_assigned_callback(null!, IntPtr.Zero);
+                    }
+                    catch
+                    {
+                        // Ignore errors clearing callbacks
+                    }
+
+                    // Now cleanup native library
+                    try
+                    {
+                        N2nNative.n2n_android_cleanup();
+                    }
+                    catch
+                    {
+                        // Ignore errors during cleanup
+                    }
+
+                    _initialized = false;
+                }
+
+                // Now safe to null the delegates
+                _statusCallbackDelegate = null;
+                _errorCallbackDelegate = null;
+                _logCallbackDelegate = null;
+                _socketCallbackDelegate = null;
+                _ipAssignedCallbackDelegate = null;
+
+                _disposed = true;
             }
-
-            // Clear callback delegates (native code handles null safely now)
-            _statusCallbackDelegate = null;
-            _errorCallbackDelegate = null;
-            _logCallbackDelegate = null;
-            _socketCallbackDelegate = null;
-            _ipAssignedCallbackDelegate = null;
-
-            // Cleanup native library
-            if (_initialized)
-            {
-                N2nNative.n2n_android_cleanup();
-                _initialized = false;
-            }
-
-            _disposed = true;
         }
 
         public void Dispose()
