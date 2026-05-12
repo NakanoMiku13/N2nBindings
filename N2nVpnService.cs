@@ -5,6 +5,7 @@ using Android.Net.Wifi;
 using Android.OS;
 using Android.Runtime;
 using System;
+using System.Net.NetworkInformation;
 using System.Threading.Tasks;
 
 namespace N2nBindings
@@ -39,6 +40,14 @@ namespace N2nBindings
         public const string ExtraMtu = "n2n.extra.MTU";
         public const string ExtraEncryption = "n2n.extra.ENCRYPTION";
         public const string ExtraIpMode = "n2n.extra.IP_MODE";
+        public const string ExtraMacAddress = "n2n.extra.MAC_ADDRESS";
+        public const string ExtraRegisterInterval = "n2n.extra.REGISTER_INTERVAL";
+        public const string ExtraRegisterTtl = "n2n.extra.REGISTER_TTL";
+        public const string ExtraMacAddressMode = "n2n.extra.MAC_ADDRESS_MODE";
+
+        // SharedPreferences
+        private const string PrefName = "n2n_prefs";
+        private const string PrefKeyFixedMac = "n2n_fixed_mac";
 
         #endregion
 
@@ -48,8 +57,11 @@ namespace N2nBindings
         private ParcelFileDescriptor? _vpnInterface;
         private N2nConfiguration? _config;
         private volatile bool _isRunning;
+        private volatile bool _isStarting;
         private volatile bool _isDestroyed;
+        private CancellationTokenSource? _startupCts;
         private readonly object _vpnLock = new object();
+        private readonly object _androidApiLock = new object();
 
         // Handler for marshalling calls to main thread
         private Handler? _mainHandler;
@@ -57,6 +69,10 @@ namespace N2nBindings
         // Wake locks to prevent Android from suspending the VPN
         private PowerManager.WakeLock? _wakeLock;
         private WifiManager.WifiLock? _wifiLock;
+
+        // Static instance tracking for proper event sender
+        private static N2nVpnService? _currentInstance;
+        private static readonly object _instanceLock = new object();
 
         #endregion
 
@@ -85,6 +101,13 @@ namespace N2nBindings
         {
             base.OnCreate();
             _isDestroyed = false;
+
+            // Track current instance for proper event sender
+            lock (_instanceLock)
+            {
+                _currentInstance = this;
+            }
+
             // Create handler on main thread for safe Android API access
             _mainHandler = new Handler(Looper.MainLooper!);
             CreateNotificationChannel();
@@ -119,6 +142,16 @@ namespace N2nBindings
             // Mark as destroyed FIRST to prevent background threads from accessing Android objects
             _isDestroyed = true;
             _mainHandler = null;
+
+            // Clear current instance reference
+            lock (_instanceLock)
+            {
+                if (_currentInstance == this)
+                {
+                    _currentInstance = null;
+                }
+            }
+
             StopVpn();
             base.OnDestroy();
         }
@@ -138,17 +171,34 @@ namespace N2nBindings
 
         private void StartVpn(Intent? intent)
         {
-            if (_isRunning)
+            if (_isRunning || _isStarting)
             {
                 return;
             }
+
+            _isStarting = true;
+            _startupCts = new CancellationTokenSource();
 
             // Run the async startup in a separate task with proper exception handling
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await StartVpnAsync(intent);
+                    await StartVpnAsync(intent, _startupCts.Token);
+                }
+                catch (System.OperationCanceledException)
+                {
+                    Android.Util.Log.Info("N2N", "VPN startup was cancelled");
+                    OnError("Connection cancelled by user");
+                    try
+                    {
+                        CleanupVpn();
+                        StopSelf();
+                    }
+                    catch
+                    {
+                        // Ignore cleanup errors
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -163,15 +213,20 @@ namespace N2nBindings
                         // Ignore cleanup errors
                     }
                 }
+                finally
+                {
+                    _isStarting = false;
+                }
             });
         }
 
-        private async Task StartVpnAsync(Intent? intent)
+        private async Task StartVpnAsync(Intent? intent, CancellationToken cancellationToken)
         {
             try
             {
-                // Check if service was destroyed before we started
+                // Check if service was destroyed or cancelled before we started
                 if (_isDestroyed) return;
+                cancellationToken.ThrowIfCancellationRequested();
 
                 // Extract configuration from intent
                 _config = ExtractConfiguration(intent);
@@ -209,6 +264,7 @@ namespace N2nBindings
 
                 // Check again before accessing Android APIs
                 if (_isDestroyed) return;
+                cancellationToken.ThrowIfCancellationRequested();
 
                 // Start foreground service
                 var notification = CreateNotification("Connecting...");
@@ -220,6 +276,7 @@ namespace N2nBindings
 
                 // Check before acquiring wake locks
                 if (_isDestroyed) return;
+                cancellationToken.ThrowIfCancellationRequested();
 
                 // Acquire wake locks to prevent Android from suspending the VPN
                 AcquireWakeLocks();
@@ -239,8 +296,11 @@ namespace N2nBindings
 
                     try
                     {
-                        using var cts = new CancellationTokenSource(AutoIpTimeoutMs);
-                        var (assignedIp, assignedNetmask) = await _edge.RequestIpAsync(_config, cts.Token);
+                        // Use combined token: both user cancellation and timeout
+                        using var timeoutCts = new CancellationTokenSource(AutoIpTimeoutMs);
+                        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+
+                        var (assignedIp, assignedNetmask) = await _edge.RequestIpAsync(_config, linkedCts.Token);
 
                         if (string.IsNullOrEmpty(assignedIp) || assignedIp == "0.0.0.0")
                         {
@@ -259,8 +319,14 @@ namespace N2nBindings
                             _config.Netmask = assignedNetmask;
                         }
                     }
+                    catch (System.OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                    {
+                        // User cancelled - rethrow to be handled by outer catch
+                        throw;
+                    }
                     catch (System.OperationCanceledException)
                     {
+                        // Timeout
                         OnError($"Timeout waiting for IP assignment from supernode (>{AutoIpTimeoutMs / 1000}s)");
                         CleanupVpn();
                         StopSelf();
@@ -275,6 +341,9 @@ namespace N2nBindings
                     }
                 }
 
+                // Check cancellation before establishing interface
+                cancellationToken.ThrowIfCancellationRequested();
+
                 // Now establish VPN interface with the actual IP (static or auto-assigned)
                 _vpnInterface = EstablishVpnInterface(_config);
                 if (_vpnInterface == null)
@@ -284,6 +353,12 @@ namespace N2nBindings
                     StopSelf();
                     return;
                 }
+
+                // Final cancellation check before starting edge
+                cancellationToken.ThrowIfCancellationRequested();
+
+                // Resolve MAC address based on mode before handing config to native
+                _config.MacAddress = ResolveMacAddress(_config);
 
                 int fd = _vpnInterface.Fd;
                 int result = _edge.Start(_config, fd);
@@ -298,6 +373,11 @@ namespace N2nBindings
 
                 _isRunning = true;
             }
+            catch (System.OperationCanceledException)
+            {
+                // User cancelled - rethrow for outer handler
+                throw;
+            }
             catch (Exception ex)
             {
                 OnError($"Exception starting VPN: {ex.Message}");
@@ -308,9 +388,19 @@ namespace N2nBindings
 
         private void StopVpn()
         {
+            // Cancel any ongoing startup operation first
+            try
+            {
+                _startupCts?.Cancel();
+            }
+            catch
+            {
+                // Ignore cancellation errors
+            }
+
             lock (_vpnLock)
             {
-                if (!_isRunning && _edge == null)
+                if (!_isRunning && _edge == null && !_isStarting)
                 {
                     return;
                 }
@@ -472,15 +562,29 @@ namespace N2nBindings
                     return;
                 }
 
-                // Check again before calling Protect (Android API)
-                if (_isDestroyed) return;
+                // Use lock to synchronize Android API access and prevent race with OnDestroy
+                bool protected_ = false;
+                lock (_androidApiLock)
+                {
+                    // Double-check after acquiring lock
+                    if (_isDestroyed) return;
 
-                bool protected_ = Protect(sock);
+                    protected_ = Protect(sock);
+                }
+
                 Android.Util.Log.Info("N2N", $"Socket created callback: protected fd={sock}: {protected_}");
 
                 if (!protected_ && !_isDestroyed)
                 {
                     Android.Util.Log.Error("N2N", "Failed to protect n2n socket - VPN traffic may loop!");
+                }
+            }
+            catch (Java.Lang.IllegalStateException ex)
+            {
+                // Service was destroyed between check and Protect call
+                if (!_isDestroyed)
+                {
+                    Android.Util.Log.Warn("N2N", $"Service destroyed during socket protection: {ex.Message}");
                 }
             }
             catch (Exception ex)
@@ -643,12 +747,112 @@ namespace N2nBindings
                 Supernode = intent?.GetStringExtra(ExtraSupernode) ?? "",
                 IpAddress = intent?.GetStringExtra(ExtraIpAddress) ?? "",
                 Netmask = intent?.GetStringExtra(ExtraNetmask) ?? "255.255.255.0",
-                Mtu = intent?.GetIntExtra(ExtraMtu, 1400) ?? 1400,
+                MacAddress = intent?.GetStringExtra(ExtraMacAddress) ?? "",
+                Mtu = intent?.GetIntExtra(ExtraMtu, 1200) ?? 1200,
                 Encryption = (N2nNative.N2nEncryption)(intent?.GetIntExtra(ExtraEncryption, (int)N2nNative.N2nEncryption.Twofish) ?? (int)N2nNative.N2nEncryption.Twofish),
-                IpMode = (N2nNative.N2nIpMode)(intent?.GetIntExtra(ExtraIpMode, (int)N2nNative.N2nIpMode.Static) ?? (int)N2nNative.N2nIpMode.Static)
+                IpMode = (N2nNative.N2nIpMode)(intent?.GetIntExtra(ExtraIpMode, (int)N2nNative.N2nIpMode.Static) ?? (int)N2nNative.N2nIpMode.Static),
+                MacMode = (MacAddressMode)(intent?.GetIntExtra(ExtraMacAddressMode, (int)MacAddressMode.RandomFixed) ?? (int)MacAddressMode.RandomFixed),
+                RegisterInterval = intent?.GetIntExtra(ExtraRegisterInterval, 30) ?? 30,
+                RegisterTtl = intent?.GetIntExtra(ExtraRegisterTtl, 64) ?? 64
             };
 
             return config;
+        }
+
+        #endregion
+
+        #region MAC Resolution
+
+        private string ResolveMacAddress(N2nConfiguration config)
+        {
+            switch (config.MacMode)
+            {
+                case MacAddressMode.FullRandom:
+                    var mac = N2nConfiguration.GenerateRandomMac();
+                    Android.Util.Log.Info("N2N", $"MAC: full-random → {mac}");
+                    return mac;
+
+                case MacAddressMode.Device:
+                    var deviceMac = GetDeviceMac();
+                    if (deviceMac != null)
+                    {
+                        Android.Util.Log.Info("N2N", $"MAC: device → {deviceMac}");
+                        return deviceMac;
+                    }
+                    Android.Util.Log.Warn("N2N", "MAC: device MAC unavailable (Android restriction), falling back to RandomFixed");
+                    return GetOrCreateFixedMac();
+
+                case MacAddressMode.RandomFixed:
+                default:
+                    return GetOrCreateFixedMac();
+            }
+        }
+
+        private string GetOrCreateFixedMac()
+        {
+            try
+            {
+                var prefs = GetSharedPreferences(PrefName, FileCreationMode.Private);
+                var existing = prefs?.GetString(PrefKeyFixedMac, null);
+                if (!string.IsNullOrEmpty(existing))
+                {
+                    Android.Util.Log.Info("N2N", $"MAC: random-fixed (persisted) → {existing}");
+                    return existing;
+                }
+                var generated = N2nConfiguration.GenerateRandomMac();
+                prefs?.Edit()?.PutString(PrefKeyFixedMac, generated)?.Apply();
+                Android.Util.Log.Info("N2N", $"MAC: random-fixed (new) → {generated}");
+                return generated;
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("N2N", $"SharedPreferences failed: {ex.Message}");
+                return N2nConfiguration.GenerateRandomMac();
+            }
+        }
+
+        private static string? GetDeviceMac()
+        {
+            // Primary: sysfs — reliable on Android < 10, restricted on newer versions
+            try
+            {
+                foreach (var name in new[] { "wlan0", "eth0", "wlan1" })
+                {
+                    var path = $"/sys/class/net/{name}/address";
+                    if (File.Exists(path))
+                    {
+                        var raw = File.ReadAllText(path).Trim().ToUpperInvariant();
+                        if (!string.IsNullOrEmpty(raw)
+                            && raw != "02:00:00:00:00:00"
+                            && raw != "00:00:00:00:00:00")
+                            return raw;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("N2N", $"MAC sysfs read failed: {ex.Message}");
+            }
+
+            // Fallback: .NET NetworkInterface
+            try
+            {
+                foreach (var iface in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    var bytes = iface.GetPhysicalAddress().GetAddressBytes();
+                    if (bytes.Length != 6) continue;
+                    if (bytes.All(b => b == 0)) continue;
+                    // Skip Android privacy placeholder 02:00:00:00:00:00
+                    if (bytes[0] == 0x02 && bytes.Skip(1).All(b => b == 0)) continue;
+                    return string.Join(":", bytes.Select(b => b.ToString("X2")));
+                }
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("N2N", $"MAC NetworkInterface read failed: {ex.Message}");
+            }
+
+            return null;
         }
 
         #endregion
@@ -676,29 +880,48 @@ namespace N2nBindings
                 // Check if we're already on the main thread
                 if (Looper.MainLooper == Looper.MyLooper())
                 {
-                    if (!_isDestroyed)
+                    // Synchronize access to Android APIs
+                    lock (_androidApiLock)
                     {
-                        action();
+                        if (!_isDestroyed)
+                        {
+                            action();
+                        }
                     }
                 }
                 else
                 {
                     handler.Post(() =>
                     {
-                        if (!_isDestroyed)
+                        // Synchronize access to Android APIs
+                        lock (_androidApiLock)
                         {
-                            try
+                            if (!_isDestroyed)
                             {
-                                action();
-                            }
-                            catch (Exception ex)
-                            {
-                                Android.Util.Log.Error("N2N", $"Exception in main thread action: {ex.Message}");
+                                try
+                                {
+                                    action();
+                                }
+                                catch (Java.Lang.IllegalStateException ex)
+                                {
+                                    // Service was destroyed between check and action
+                                    Android.Util.Log.Warn("N2N", $"Service destroyed during action: {ex.Message}");
+                                }
+                                catch (Exception ex)
+                                {
+                                    Android.Util.Log.Error("N2N", $"Exception in main thread action: {ex.Message}");
+                                }
                             }
                         }
                     });
                 }
                 return true;
+            }
+            catch (Java.Lang.IllegalStateException ex)
+            {
+                // Handler might be invalid if service is being destroyed
+                Android.Util.Log.Warn("N2N", $"Handler invalid: {ex.Message}");
+                return false;
             }
             catch (Exception ex)
             {
@@ -839,6 +1062,7 @@ namespace N2nBindings
 
             try
             {
+                // UpdateStatus is safe - it only updates static state and invokes static event
                 UpdateStatus(e.Status);
 
                 // Check again after UpdateStatus in case service was destroyed
@@ -854,6 +1078,14 @@ namespace N2nBindings
                 };
 
                 UpdateNotification(statusText);
+            }
+            catch (Java.Lang.IllegalStateException ex)
+            {
+                // Service was destroyed during callback
+                if (!_isDestroyed)
+                {
+                    Android.Util.Log.Warn("N2N", $"Service destroyed in OnEdgeStatusChanged: {ex.Message}");
+                }
             }
             catch (Exception ex)
             {
@@ -871,7 +1103,16 @@ namespace N2nBindings
 
             try
             {
+                // OnError is safe - it only logs and invokes static event
                 OnError(e.Message);
+            }
+            catch (Java.Lang.IllegalStateException ex)
+            {
+                // Service was destroyed during callback
+                if (!_isDestroyed)
+                {
+                    Android.Util.Log.Warn("N2N", $"Service destroyed in OnEdgeError: {ex.Message}");
+                }
             }
             catch (Exception ex)
             {
@@ -890,11 +1131,12 @@ namespace N2nBindings
             try
             {
                 // Log messages can be forwarded to Android logging
+                // Android.Util.Log is static and thread-safe
                 Android.Util.Log.Debug("N2N", e.Message);
             }
             catch
             {
-                // Ignore logging errors
+                // Ignore logging errors - logging should never cause crashes
             }
         }
 
@@ -903,7 +1145,13 @@ namespace N2nBindings
             CurrentStatus = status;
             try
             {
-                StatusChanged?.Invoke(null, status);
+                // Get current instance for proper sender (avoids null sender issues)
+                N2nVpnService? sender;
+                lock (_instanceLock)
+                {
+                    sender = _currentInstance;
+                }
+                StatusChanged?.Invoke(sender, status);
             }
             catch (Exception ex)
             {
@@ -916,7 +1164,13 @@ namespace N2nBindings
             Android.Util.Log.Error("N2N", message);
             try
             {
-                ErrorOccurred?.Invoke(null, message);
+                // Get current instance for proper sender (avoids null sender issues)
+                N2nVpnService? sender;
+                lock (_instanceLock)
+                {
+                    sender = _currentInstance;
+                }
+                ErrorOccurred?.Invoke(sender, message);
             }
             catch (Exception ex)
             {
@@ -927,6 +1181,66 @@ namespace N2nBindings
         #endregion
 
         #region Static Helper Methods
+
+        /// <summary>
+        /// Cancels an ongoing VPN connection attempt.
+        /// This is useful when the connection is stuck (e.g., waiting for supernode).
+        /// </summary>
+        /// <param name="context">Android context</param>
+        public static void CancelConnection(Context context)
+        {
+            if (context == null)
+                throw new ArgumentNullException(nameof(context));
+
+            Android.Util.Log.Info("N2N", "CancelConnection requested");
+
+            // Cancel via the current instance's startup CTS
+            N2nVpnService? instance;
+            lock (_instanceLock)
+            {
+                instance = _currentInstance;
+            }
+
+            if (instance != null && instance._isStarting)
+            {
+                try
+                {
+                    instance._startupCts?.Cancel();
+                    Android.Util.Log.Info("N2N", "Startup cancellation requested");
+                }
+                catch (Exception ex)
+                {
+                    Android.Util.Log.Warn("N2N", $"Error cancelling startup: {ex.Message}");
+                }
+            }
+
+            // Also send stop intent to ensure service stops
+            try
+            {
+                var intent = CreateStopIntent(context);
+                context.StartService(intent);
+            }
+            catch (Exception ex)
+            {
+                Android.Util.Log.Warn("N2N", $"Error sending stop intent: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Gets whether a connection attempt is in progress.
+        /// </summary>
+        public static bool IsConnecting
+        {
+            get
+            {
+                N2nVpnService? instance;
+                lock (_instanceLock)
+                {
+                    instance = _currentInstance;
+                }
+                return instance?._isStarting ?? false;
+            }
+        }
 
         /// <summary>
         /// Creates an intent to start the VPN service.
@@ -952,6 +1266,9 @@ namespace N2nBindings
             intent.PutExtra(ExtraMtu, config.Mtu);
             intent.PutExtra(ExtraEncryption, (int)config.Encryption);
             intent.PutExtra(ExtraIpMode, (int)config.IpMode);
+            intent.PutExtra(ExtraMacAddress, config.MacAddress ?? string.Empty);
+            intent.PutExtra(ExtraRegisterInterval, config.RegisterInterval);
+            intent.PutExtra(ExtraRegisterTtl, config.RegisterTtl);
             return intent;
         }
 

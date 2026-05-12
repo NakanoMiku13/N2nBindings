@@ -8,6 +8,31 @@ namespace N2nBindings
     /// Configuration for the n2n edge client.
     /// Provides a high-level, validated configuration class for C# applications.
     /// </summary>
+    /// <summary>
+    /// Controls how the virtual interface MAC address is determined on each connection.
+    /// </summary>
+    public enum MacAddressMode
+    {
+        /// <summary>
+        /// Generate a random MAC once and persist it globally across all connections and restarts.
+        /// Recommended default: stable virtual identity that prevents supernode peer table churn.
+        /// </summary>
+        RandomFixed = 0,
+
+        /// <summary>
+        /// Generate a brand new random MAC on every connection attempt.
+        /// Maximum anonymity; will cause supernode peer table churn on retries.
+        /// </summary>
+        FullRandom = 1,
+
+        /// <summary>
+        /// Use the device's hardware MAC address.
+        /// On Android 10+, hardware MAC access is restricted by the OS;
+        /// falls back to RandomFixed behavior if unavailable.
+        /// </summary>
+        Device = 2
+    }
+
     public class N2nConfiguration
     {
         #region Network Identification
@@ -77,7 +102,7 @@ namespace N2nBindings
         /// Default: 1400. Valid range: 100-65535.
         /// </summary>
         [Range(100, 65535, ErrorMessage = "MTU must be between 100 and 65535")]
-        public int Mtu { get; set; } = 1400;
+        public int Mtu { get; set; } = 1200;
 
         /// <summary>
         /// Local UDP port for n2n traffic.
@@ -99,6 +124,12 @@ namespace N2nBindings
         /// Default: Static
         /// </summary>
         public N2nNative.N2nIpMode IpMode { get; set; } = N2nNative.N2nIpMode.Static;
+
+        /// <summary>
+        /// Controls how the virtual interface MAC address is determined.
+        /// Default: RandomFixed — generates once and persists, preventing supernode churn.
+        /// </summary>
+        public MacAddressMode MacMode { get; set; } = MacAddressMode.RandomFixed;
 
         #endregion
 
@@ -134,17 +165,28 @@ namespace N2nBindings
 
         /// <summary>
         /// Supernode registration interval in seconds.
-        /// Default: 20
+        /// Default: 20 (matches REGISTER_SUPER_INTERVAL_DFL in the native library).
+        ///
+        /// This value controls two timers in the native edge loop:
+        ///   - Normal renewal:  fires every register_interval seconds
+        ///   - Fast retry:      fires every register_interval / 10 seconds while sn_wait=1
+        ///
+        /// IMPORTANT: integer division applies to the fast-retry path.
+        /// Setting this to a value below 10 truncates the fast-retry interval to 0,
+        /// causing the edge to hammer the supernode on every main loop iteration
+        /// while waiting for a registration ACK.
         /// </summary>
         [Range(1, 3600, ErrorMessage = "Register interval must be between 1 and 3600 seconds")]
-        public int RegisterInterval { get; set; } = 20;
+        public int RegisterInterval { get; set; } = 30;
 
         /// <summary>
-        /// Registration TTL for NAT traversal.
-        /// Default: 1
+        /// IP TTL for UDP registration packets sent to the supernode and peers.
+        /// Default: 64. Controls how many router hops the registration packet can traverse.
+        /// A value of 1 means the packet cannot cross any router — only valid if the
+        /// supernode is on the same local subnet, which is almost never the case.
         /// </summary>
         [Range(1, 255, ErrorMessage = "Register TTL must be between 1 and 255")]
-        public int RegisterTtl { get; set; } = 1;
+        public int RegisterTtl { get; set; } = 64;
 
         #endregion
 
@@ -261,6 +303,22 @@ namespace N2nBindings
             };
 
             return native;
+        }
+
+        #endregion
+
+        #region MAC
+
+        /// <summary>
+        /// Generates a random locally administered unicast MAC address.
+        /// </summary>
+        public static string GenerateRandomMac()
+        {
+            var bytes = new byte[6];
+            Random.Shared.NextBytes(bytes);
+            // Set locally administered bit (bit 1) and clear multicast bit (bit 0) of first octet
+            bytes[0] = (byte)((bytes[0] | 0x02) & 0xFE);
+            return string.Join(":", bytes.Select(b => b.ToString("X2")));
         }
 
         #endregion
