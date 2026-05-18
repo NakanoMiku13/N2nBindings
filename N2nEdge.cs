@@ -2,6 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Android.Util;
 
 namespace N2nBindings
 {
@@ -13,12 +14,31 @@ namespace N2nBindings
     {
         #region Fields
 
-        private bool _disposed;
-        private bool _initialized;
+        private volatile bool _disposed;
+        private volatile bool _initialized;
+        private readonly object _initLock = new object();
+        private readonly object _callbackLock = new object();
+
+        // Delegate instances - kept alive to prevent GC
         private N2nNative.StatusCallback? _statusCallbackDelegate;
         private N2nNative.ErrorCallback? _errorCallbackDelegate;
         private N2nNative.LogCallback? _logCallbackDelegate;
         private N2nNative.SocketCallback? _socketCallbackDelegate;
+        private N2nNative.IpAssignedCallback? _ipAssignedCallbackDelegate;
+
+        // GCHandles to pin delegates and prevent garbage collection during native calls
+        private GCHandle _statusCallbackHandle;
+        private GCHandle _errorCallbackHandle;
+        private GCHandle _logCallbackHandle;
+        private GCHandle _socketCallbackHandle;
+        private GCHandle _ipAssignedCallbackHandle;
+
+        // No-op callbacks for safe cleanup (avoids passing null to native code)
+        private static readonly N2nNative.StatusCallback NoOpStatusCallback = (_, __) => { };
+        private static readonly N2nNative.ErrorCallback NoOpErrorCallback = (_, __, ___) => { };
+        private static readonly N2nNative.LogCallback NoOpLogCallback = (_, __, ___) => { };
+        private static readonly N2nNative.SocketCallback NoOpSocketCallback = (_, __) => { };
+        private static readonly N2nNative.IpAssignedCallback NoOpIpAssignedCallback = (_, __, ___) => { };
 
         #endregion
 
@@ -45,6 +65,12 @@ namespace N2nBindings
         /// This event may be raised multiple times during a session (e.g., on supernode reconnection).
         /// </summary>
         public event EventHandler<SocketCreatedEventArgs>? SocketCreated;
+
+        /// <summary>
+        /// Raised when an IP address has been assigned by the supernode (auto IP mode).
+        /// Use this to configure the VPN interface with the assigned IP before calling StartAsync().
+        /// </summary>
+        public event EventHandler<IpAssignedEventArgs>? IpAssigned;
 
         #endregion
 
@@ -103,30 +129,47 @@ namespace N2nBindings
         {
             if (_initialized) return;
 
-            int result = N2nNative.n2n_android_init();
-            if (result != 0)
+            lock (_initLock)
             {
-                throw new InvalidOperationException($"Failed to initialize n2n library: error {result}");
+                if (_initialized) return;
+
+                int result = N2nNative.n2n_android_init();
+                if (result != 0)
+                {
+                    throw new InvalidOperationException($"Failed to initialize n2n library: error {result}");
+                }
+
+                // Set up callbacks
+                SetupCallbacks();
+
+                _initialized = true;
             }
-
-            // Set up callbacks
-            SetupCallbacks();
-
-            _initialized = true;
         }
 
         private void SetupCallbacks()
         {
-            // Create delegates and prevent them from being garbage collected
-            _statusCallbackDelegate = OnNativeStatusCallback;
-            _errorCallbackDelegate = OnNativeErrorCallback;
-            _logCallbackDelegate = OnNativeLogCallback;
-            _socketCallbackDelegate = OnNativeSocketCallback;
+            lock (_callbackLock)
+            {
+                // Create delegates and pin them with GCHandle to prevent garbage collection
+                _statusCallbackDelegate = OnNativeStatusCallback;
+                _errorCallbackDelegate = OnNativeErrorCallback;
+                _logCallbackDelegate = OnNativeLogCallback;
+                _socketCallbackDelegate = OnNativeSocketCallback;
+                _ipAssignedCallbackDelegate = OnNativeIpAssignedCallback;
 
-            N2nNative.n2n_android_set_status_callback(_statusCallbackDelegate, IntPtr.Zero);
-            N2nNative.n2n_android_set_error_callback(_errorCallbackDelegate, IntPtr.Zero);
-            N2nNative.n2n_android_set_log_callback(_logCallbackDelegate, IntPtr.Zero);
-            N2nNative.n2n_android_set_socket_callback(_socketCallbackDelegate, IntPtr.Zero);
+                // Pin delegates to prevent GC from moving/collecting them during native calls
+                _statusCallbackHandle = GCHandle.Alloc(_statusCallbackDelegate);
+                _errorCallbackHandle = GCHandle.Alloc(_errorCallbackDelegate);
+                _logCallbackHandle = GCHandle.Alloc(_logCallbackDelegate);
+                _socketCallbackHandle = GCHandle.Alloc(_socketCallbackDelegate);
+                _ipAssignedCallbackHandle = GCHandle.Alloc(_ipAssignedCallbackDelegate);
+
+                N2nNative.n2n_android_set_status_callback(_statusCallbackDelegate, IntPtr.Zero);
+                N2nNative.n2n_android_set_error_callback(_errorCallbackDelegate, IntPtr.Zero);
+                N2nNative.n2n_android_set_log_callback(_logCallbackDelegate, IntPtr.Zero);
+                N2nNative.n2n_android_set_socket_callback(_socketCallbackDelegate, IntPtr.Zero);
+                N2nNative.n2n_android_set_ip_assigned_callback(_ipAssignedCallbackDelegate, IntPtr.Zero);
+            }
         }
 
         #endregion
@@ -288,6 +331,7 @@ namespace N2nBindings
         /// <param name="level">Log level (0=error only, 4=debug)</param>
         public void SetLogLevel(int level)
         {
+            ThrowIfDisposed();
             N2nNative.n2n_android_set_log_level(level);
         }
 
@@ -298,39 +342,227 @@ namespace N2nBindings
         /// <returns>Socket file descriptor, or -1 if not running</returns>
         public int GetSocket()
         {
+            ThrowIfDisposed();
             return N2nNative.n2n_android_get_socket();
+        }
+
+        /// <summary>
+        /// Default timeout for IP request from supernode (30 seconds).
+        /// </summary>
+        private const int DefaultIpRequestTimeoutMs = 30000;
+
+        /// <summary>
+        /// Requests an IP address from the supernode (auto IP mode).
+        /// This method connects to the supernode to request an automatic IP assignment.
+        /// The IpAssigned event will be raised when the IP is assigned.
+        /// </summary>
+        /// <param name="config">Configuration with IpMode set to Auto</param>
+        /// <param name="cancellationToken">Cancellation token (default timeout of 30 seconds if not provided)</param>
+        /// <returns>The assigned IP address and netmask</returns>
+        /// <exception cref="OperationCanceledException">Thrown if the operation times out or is cancelled</exception>
+        /// <exception cref="InvalidOperationException">Thrown if IpMode is not Auto or if the request fails</exception>
+        public async Task<(string IpAddress, string Netmask)> RequestIpAsync(
+            N2nConfiguration config,
+            CancellationToken cancellationToken = default)
+        {
+            ThrowIfDisposed();
+
+            if (config.IpMode != N2nNative.N2nIpMode.Auto)
+            {
+                throw new InvalidOperationException("RequestIpAsync requires IpMode to be Auto");
+            }
+
+            var tcs = new TaskCompletionSource<(string, string)>();
+
+            void OnIpAssigned(object? sender, IpAssignedEventArgs e)
+            {
+                tcs.TrySetResult((e.IpAddress, e.Netmask));
+            }
+
+            void OnError(object? sender, ErrorEventArgs e)
+            {
+                tcs.TrySetException(new InvalidOperationException($"Failed to get IP: {e.Message}"));
+            }
+
+            IpAssigned += OnIpAssigned;
+            ErrorOccurred += OnError;
+
+            // Create a linked token with default timeout if no cancellation token provided
+            using var timeoutCts = new CancellationTokenSource(DefaultIpRequestTimeoutMs);
+            using var linkedCts = cancellationToken == default
+                ? timeoutCts
+                : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+
+            try
+            {
+                var nativeConfig = config.ToNative();
+                int result = N2nNative.n2n_android_request_ip(ref nativeConfig);
+
+                if (result != 0)
+                {
+                    throw new InvalidOperationException($"Failed to request IP: error {result}, {LastError}");
+                }
+
+                using (linkedCts.Token.Register(() => tcs.TrySetCanceled(linkedCts.Token)))
+                {
+                    return await tcs.Task;
+                }
+            }
+            finally
+            {
+                IpAssigned -= OnIpAssigned;
+                ErrorOccurred -= OnError;
+            }
+        }
+
+        /// <summary>
+        /// Gets the last assigned IP address (auto IP mode).
+        /// </summary>
+        /// <param name="ipAddress">The assigned IP address, or null if not assigned</param>
+        /// <param name="netmask">The assigned netmask, or null if not assigned</param>
+        /// <returns>true if an IP has been assigned, false otherwise</returns>
+        public bool GetAssignedIp(out string? ipAddress, out string? netmask)
+        {
+            return N2nNative.GetAssignedIp(out ipAddress, out netmask);
         }
 
         #endregion
 
         #region Native Callbacks
 
+        /// <summary>
+        /// Safely marshals a string from an IntPtr, handling potential invalid pointers.
+        /// </summary>
+        private static string SafeMarshalString(IntPtr ptr, string defaultValue)
+        {
+            if (ptr == IntPtr.Zero)
+                return defaultValue;
+
+            try
+            {
+                return Marshal.PtrToStringAnsi(ptr) ?? defaultValue;
+            }
+            catch (AccessViolationException)
+            {
+                // Pointer was invalid or memory was freed
+                Log.Warn("N2nEdge", "AccessViolationException during string marshalling");
+                return defaultValue;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("N2nEdge", $"Exception during string marshalling: {ex.Message}");
+                return defaultValue;
+            }
+        }
+
         private void OnNativeStatusCallback(N2nNative.N2nStatus status, IntPtr userData)
         {
-            StatusChanged?.Invoke(this, new StatusChangedEventArgs(status));
+            // Check disposed state FIRST to prevent use-after-free
+            if (_disposed) return;
+
+            try
+            {
+                lock (_callbackLock)
+                {
+                    // Double-check after acquiring lock
+                    if (_disposed) return;
+                    StatusChanged?.Invoke(this, new StatusChangedEventArgs(status));
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error("N2nEdge", $"Exception in StatusChanged handler: {ex.Message}");
+            }
         }
 
         private void OnNativeErrorCallback(int errorCode, IntPtr errorMessage, IntPtr userData)
         {
-            string message = errorMessage != IntPtr.Zero
-                ? Marshal.PtrToStringAnsi(errorMessage) ?? "Unknown error"
-                : "Unknown error";
+            // Check disposed state FIRST to prevent use-after-free
+            if (_disposed) return;
 
-            ErrorOccurred?.Invoke(this, new ErrorEventArgs(errorCode, message));
+            try
+            {
+                // Marshal string before acquiring lock to minimize lock time
+                string message = SafeMarshalString(errorMessage, "Unknown error");
+
+                lock (_callbackLock)
+                {
+                    // Double-check after acquiring lock
+                    if (_disposed) return;
+                    ErrorOccurred?.Invoke(this, new ErrorEventArgs(errorCode, message));
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error("N2nEdge", $"Exception in ErrorOccurred handler: {ex.Message}");
+            }
         }
 
         private void OnNativeLogCallback(int level, IntPtr message, IntPtr userData)
         {
-            string logMessage = message != IntPtr.Zero
-                ? Marshal.PtrToStringAnsi(message) ?? string.Empty
-                : string.Empty;
+            // Check disposed state FIRST to prevent use-after-free
+            if (_disposed) return;
 
-            LogReceived?.Invoke(this, new LogEventArgs(level, logMessage));
+            try
+            {
+                // Marshal string before acquiring lock to minimize lock time
+                string logMessage = SafeMarshalString(message, string.Empty);
+
+                lock (_callbackLock)
+                {
+                    // Double-check after acquiring lock
+                    if (_disposed) return;
+                    LogReceived?.Invoke(this, new LogEventArgs(level, logMessage));
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error("N2nEdge", $"Exception in LogReceived handler: {ex.Message}");
+            }
         }
 
         private void OnNativeSocketCallback(int socketFd, IntPtr userData)
         {
-            SocketCreated?.Invoke(this, new SocketCreatedEventArgs(socketFd));
+            // Check disposed state FIRST to prevent use-after-free
+            if (_disposed) return;
+
+            try
+            {
+                lock (_callbackLock)
+                {
+                    // Double-check after acquiring lock
+                    if (_disposed) return;
+                    SocketCreated?.Invoke(this, new SocketCreatedEventArgs(socketFd));
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error("N2nEdge", $"Exception in SocketCreated handler: {ex.Message}");
+            }
+        }
+
+        private void OnNativeIpAssignedCallback(IntPtr ipAddress, IntPtr netmask, IntPtr userData)
+        {
+            // Check disposed state FIRST to prevent use-after-free
+            if (_disposed) return;
+
+            try
+            {
+                // Marshal strings before acquiring lock to minimize lock time
+                string ip = SafeMarshalString(ipAddress, string.Empty);
+                string mask = SafeMarshalString(netmask, "255.255.255.0");
+
+                lock (_callbackLock)
+                {
+                    // Double-check after acquiring lock
+                    if (_disposed) return;
+                    IpAssigned?.Invoke(this, new IpAssignedEventArgs(ip, mask));
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Error("N2nEdge", $"Exception in IpAssigned handler: {ex.Message}");
+            }
         }
 
         #endregion
@@ -349,29 +581,99 @@ namespace N2nBindings
         {
             if (_disposed) return;
 
-            if (disposing)
+            lock (_initLock)
             {
-                // Stop if running
-                if (IsRunning)
+                if (_disposed) return;
+
+                // Mark as disposed immediately to signal callbacks to stop processing
+                _disposed = true;
+
+                if (disposing)
                 {
-                    try { Stop(); } catch { /* Ignore errors during dispose */ }
+                    // Stop if running - check _initialized to avoid calling native code unnecessarily
+                    if (_initialized)
+                    {
+                        try
+                        {
+                            if (N2nNative.n2n_android_is_running())
+                            {
+                                N2nNative.n2n_android_stop();
+                            }
+                        }
+                        catch
+                        {
+                            // Ignore errors during dispose
+                        }
+                    }
+                }
+
+                // Clear native callbacks using no-op callbacks instead of null
+                // This prevents null pointer dereference in native code
+                if (_initialized)
+                {
+                    lock (_callbackLock)
+                    {
+                        try
+                        {
+                            // Replace with no-op callbacks to prevent crashes if native code
+                            // tries to invoke callbacks during or after cleanup
+                            N2nNative.n2n_android_set_status_callback(NoOpStatusCallback, IntPtr.Zero);
+                            N2nNative.n2n_android_set_error_callback(NoOpErrorCallback, IntPtr.Zero);
+                            N2nNative.n2n_android_set_log_callback(NoOpLogCallback, IntPtr.Zero);
+                            N2nNative.n2n_android_set_socket_callback(NoOpSocketCallback, IntPtr.Zero);
+                            N2nNative.n2n_android_set_ip_assigned_callback(NoOpIpAssignedCallback, IntPtr.Zero);
+                        }
+                        catch
+                        {
+                            // Ignore errors clearing callbacks
+                        }
+
+                        // Free GCHandles to allow garbage collection of delegates
+                        FreeGCHandle(ref _statusCallbackHandle);
+                        FreeGCHandle(ref _errorCallbackHandle);
+                        FreeGCHandle(ref _logCallbackHandle);
+                        FreeGCHandle(ref _socketCallbackHandle);
+                        FreeGCHandle(ref _ipAssignedCallbackHandle);
+
+                        // Now safe to null the delegates
+                        _statusCallbackDelegate = null;
+                        _errorCallbackDelegate = null;
+                        _logCallbackDelegate = null;
+                        _socketCallbackDelegate = null;
+                        _ipAssignedCallbackDelegate = null;
+                    }
+
+                    // Now cleanup native library
+                    try
+                    {
+                        N2nNative.n2n_android_cleanup();
+                    }
+                    catch
+                    {
+                        // Ignore errors during cleanup
+                    }
+
+                    _initialized = false;
                 }
             }
+        }
 
-            // Clear callback delegates (native code handles null safely now)
-            _statusCallbackDelegate = null;
-            _errorCallbackDelegate = null;
-            _logCallbackDelegate = null;
-            _socketCallbackDelegate = null;
-
-            // Cleanup native library
-            if (_initialized)
+        /// <summary>
+        /// Safely frees a GCHandle if it is allocated.
+        /// </summary>
+        private static void FreeGCHandle(ref GCHandle handle)
+        {
+            if (handle.IsAllocated)
             {
-                N2nNative.n2n_android_cleanup();
-                _initialized = false;
+                try
+                {
+                    handle.Free();
+                }
+                catch
+                {
+                    // Ignore - handle may already be freed
+                }
             }
-
-            _disposed = true;
         }
 
         public void Dispose()
@@ -442,6 +744,28 @@ namespace N2nBindings
         public SocketCreatedEventArgs(int socketFd)
         {
             SocketFd = socketFd;
+        }
+    }
+
+    /// <summary>
+    /// Event arguments for IP address assignment (auto IP mode).
+    /// </summary>
+    public class IpAssignedEventArgs : EventArgs
+    {
+        /// <summary>
+        /// The assigned IP address (e.g., "10.128.0.5").
+        /// </summary>
+        public string IpAddress { get; }
+
+        /// <summary>
+        /// The assigned network mask (e.g., "255.255.255.0").
+        /// </summary>
+        public string Netmask { get; }
+
+        public IpAssignedEventArgs(string ipAddress, string netmask)
+        {
+            IpAddress = ipAddress;
+            Netmask = netmask;
         }
     }
 

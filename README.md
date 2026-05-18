@@ -1,7 +1,7 @@
 # N2nBindings - N2N VPN Client for .NET MAUI Android
 
-**Version:** 2.2.0
-**Last Updated:** December 2024
+**Version:** 2.5.0
+**Last Updated:** April 2026
 **.NET Version:** 9.0
 
 ---
@@ -37,7 +37,8 @@
 - **Latest n2n v3** - Built from the latest n2n source code
 - **Async Support** - Full async/await pattern for connection management
 - **Event-Driven** - Status changes, errors, and logs delivered via events
-- **Thread-Safe** - Safe to call from any thread
+- **Thread-Safe** - Safe to call from any thread with GCHandle pinning and double-checked locking
+- **Connection Cancellation** - Cancel ongoing connection attempts programmatically
 
 ### How It Works
 
@@ -290,16 +291,37 @@ cp -r output/lib/* /path/to/N2nBindings/lib/
 | `SecretKey` | string | "" | Encryption password |
 | `Supernode` | string | Required | Supernode address "host:port" |
 | `Supernode2` | string? | null | Backup supernode |
-| `IpAddress` | string | Required | Local VPN IP address |
+| `IpAddress` | string | Required* | Local VPN IP address (*not required for Auto IP mode) |
 | `Netmask` | string | "255.255.255.0" | Network mask |
-| `MacAddress` | string? | Auto | Virtual MAC address |
-| `Mtu` | int | 1400 | Maximum transmission unit |
+| `MacAddress` | string? | Auto | Resolved automatically by `MacMode`; can be set manually to bypass mode resolution |
+| `MacMode` | enum | RandomFixed | MAC address assignment mode. See MAC Mode Options. |
+| `Mtu` | int | 1200 | Maximum transmission unit. 1200 provides safe headroom for n2n/encryption/UDP/IP overhead on mobile networks. |
 | `LocalPort` | int | 0 (auto) | Local UDP port |
 | `Encryption` | enum | Twofish | Encryption algorithm |
+| `IpMode` | enum | Static | IP assignment mode (Static or Auto) |
 | `AllowP2P` | bool | true | Enable peer-to-peer |
 | `AllowRouting` | bool | false | Accept routed packets |
 | `HeaderEncryption` | bool | false | Encrypt packet headers |
 | `Compression` | bool | false | Enable compression |
+| `RegisterInterval` | int | 30 | Supernode registration interval in seconds (1-3600). Controls normal renewal period and fast-retry cadence (`interval / 10`). Must be ≥ 10 to avoid integer truncation. |
+| `RegisterTtl` | int | 64 | IP TTL for UDP registration packets (1-255). Controls how many router hops the packet can traverse. Value of 1 drops the packet at the first router — only valid if the supernode is on the same local subnet. |
+
+### IP Mode Options
+
+| Value | Description |
+|-------|-------------|
+| `Static` | Use the `IpAddress` property (user-defined). Default mode. |
+| `Auto` | Request IP address automatically from supernode. Use `RequestIpAsync()` before starting. |
+
+### MAC Mode Options
+
+| Value | Description |
+|-------|-------------|
+| `RandomFixed` | **(Default)** Generates a random MAC once, persists it globally in `SharedPreferences`, and reuses it on every connection and app restart. Prevents supernode peer table churn on reconnects. |
+| `FullRandom` | Generates a brand new random MAC on every connection attempt. Maximum anonymity, but causes supernode churn on retries — use intentionally. |
+| `Device` | Reads the hardware MAC from the device (sysfs primary, `.NET NetworkInterface` fallback). On Android 10+ the OS restricts hardware MAC access; automatically falls back to `RandomFixed` if the real MAC cannot be read. |
+
+> **Why this matters:** when `MacAddress` is left empty, the native library generates a new random MAC on every call to `n2n_android_start()`. Each reconnect or retry therefore looks like a brand new device to the supernode, growing its peer table unboundedly. `RandomFixed` is the safe default that gives you a stable virtual identity without exposing real hardware.
 
 ### Encryption Options
 
@@ -358,6 +380,12 @@ N2nStatistics GetStatistics();
 
 // Set log level (0-4)
 void SetLogLevel(int level);
+
+// Request IP from supernode (auto IP mode)
+Task<(string IpAddress, string Netmask)> RequestIpAsync(N2nConfiguration config, CancellationToken ct = default);
+
+// Get last assigned IP (auto IP mode)
+bool GetAssignedIp(out string? ipAddress, out string? netmask);
 ```
 
 #### Events
@@ -371,6 +399,12 @@ event EventHandler<ErrorEventArgs> ErrorOccurred;
 
 // Log message received
 event EventHandler<LogEventArgs> LogReceived;
+
+// Socket created (protect with VpnService.Protect())
+event EventHandler<SocketCreatedEventArgs> SocketCreated;
+
+// IP assigned by supernode (auto IP mode)
+event EventHandler<IpAssignedEventArgs> IpAssigned;
 ```
 
 ### N2nVpnService Static Methods
@@ -382,39 +416,50 @@ static Intent CreateStartIntent(Context context, N2nConfiguration config);
 // Create intent to stop VPN
 static Intent CreateStopIntent(Context context);
 
+// Cancel an ongoing connection attempt (e.g., stuck waiting for supernode)
+static void CancelConnection(Context context);
+
+// Check if a connection attempt is in progress
+static bool IsConnecting { get; }
+
 // Check if VPN permission is granted
 static bool HasVpnPermission(Context context);
 
 // Get intent to request VPN permission
 static Intent? GetVpnPermissionIntent(Context context);
 
+// Check if the app is exempt from battery optimizations
+static bool IsIgnoringBatteryOptimizations(Context context);
+
+// Get intent to request battery optimization exemption
+static Intent? GetBatteryOptimizationIntent(Context context);
+
 // Current status
 static N2nNative.N2nStatus CurrentStatus { get; }
 
 // Status changed event
 static event EventHandler<N2nNative.N2nStatus> StatusChanged;
+
+// Error event
+static event EventHandler<string> ErrorOccurred;
 ```
 
 ---
 
 ## Usage Examples
 
-### Basic Connection
+### Basic Connection (Static IP)
 
 ```csharp
 using N2nBindings;
 
-// Create configuration
-var config = new N2nConfiguration
-{
-    Community = "mynetwork",
-    SecretKey = "mysecretpassword",
-    Supernode = "supernode.example.com:7654",
-    IpAddress = "10.0.0.100",
-    Netmask = "255.255.255.0",
-    Encryption = N2nNative.N2nEncryption.Twofish,
-    AllowP2P = true
-};
+// Create configuration with static IP
+var config = N2nConfiguration.Create(
+    community: "mynetwork",
+    supernode: "supernode.example.com:7654",
+    ipAddress: "10.0.0.100",
+    secretKey: "mysecretpassword"
+);
 
 // Validate
 var error = config.Validate();
@@ -427,6 +472,80 @@ if (error != null)
 // Start via VpnService
 var intent = N2nVpnService.CreateStartIntent(context, config);
 context.StartService(intent);
+```
+
+### Auto IP Mode (DHCP-like)
+
+```csharp
+using N2nBindings;
+
+// Create configuration for auto IP assignment
+var config = N2nConfiguration.CreateAutoIp(
+    community: "mynetwork",
+    supernode: "supernode.example.com:7654",
+    secretKey: "mysecretpassword"
+);
+
+// Create edge instance
+using var edge = new N2nEdge();
+
+// Handle socket creation for VPN protection
+edge.SocketCreated += (s, e) =>
+{
+    // IMPORTANT: Protect the socket from VPN routing
+    vpnService.Protect(e.SocketFd);
+};
+
+// Request IP from supernode
+var (assignedIp, assignedNetmask) = await edge.RequestIpAsync(config);
+
+Console.WriteLine($"Assigned IP: {assignedIp}/{assignedNetmask}");
+
+// Update config with assigned IP
+config.IpAddress = assignedIp;
+config.Netmask = assignedNetmask;
+
+// Now create VPN interface with the assigned IP and start edge
+// ... VpnService.Builder setup with assignedIp ...
+await edge.StartAsync(config, tunFd);
+```
+
+### MAC Address Modes
+
+```csharp
+// Default — RandomFixed: stable virtual identity, generated once and persisted globally.
+// No extra setup needed; this is the recommended mode for most use cases.
+var config = N2nConfiguration.Create("mynetwork", "supernode:7654", "10.0.0.100");
+// config.MacMode == MacAddressMode.RandomFixed by default
+
+// Full random: new identity on every connection attempt (anonymity mode).
+// Be aware this causes supernode churn on retries.
+config.MacMode = MacAddressMode.FullRandom;
+
+// Device MAC: use the hardware MAC of this device.
+// Falls back silently to RandomFixed on Android 10+ if hardware MAC is restricted.
+config.MacMode = MacAddressMode.Device;
+```
+
+When using `N2nVpnService` via intents, pass the mode as an int extra:
+
+```csharp
+intent.PutExtra(N2nVpnService.ExtraMacAddressMode, (int)MacAddressMode.FullRandom);
+```
+
+To reset the persisted `RandomFixed` MAC (e.g., for a fresh identity), clear the app's `SharedPreferences` entry `n2n_fixed_mac` from preference file `n2n_prefs`, or switch to `FullRandom` for one connection then back to `RandomFixed`.
+
+### Cancelling a Connection
+
+```csharp
+using N2nBindings;
+
+// Check if a connection is in progress
+if (N2nVpnService.IsConnecting)
+{
+    // Cancel the ongoing connection attempt
+    N2nVpnService.CancelConnection(context);
+}
 ```
 
 ### Using N2nEdge Directly
@@ -513,8 +632,17 @@ public partial class VpnPage : ContentPage
     private void OnDisconnectClicked(object sender, EventArgs e)
     {
         var context = Platform.CurrentActivity;
-        var intent = N2nVpnService.CreateStopIntent(context);
-        context.StartService(intent);
+
+        // Cancel if still connecting, otherwise stop
+        if (N2nVpnService.IsConnecting)
+        {
+            N2nVpnService.CancelConnection(context);
+        }
+        else
+        {
+            var intent = N2nVpnService.CreateStopIntent(context);
+            context.StartService(intent);
+        }
     }
 
     private void OnVpnStatusChanged(object? sender, N2nNative.N2nStatus status)
@@ -763,6 +891,86 @@ Test on both ARM64 and ARM32 devices/emulators:
 
 ## Changelog
 
+### v2.5.0 (April 2026)
+
+**Default configuration tuned for zero packet loss on mobile networks:**
+- `RegisterInterval` default: 20 → 30 (fast-retry every 3s, normal renewal every 30s)
+- `RegisterTtl` default: 1 → 64 — **this was a significant bug**: TTL=1 means UDP registration packets cannot cross any router, so any supernode more than one hop away would never receive registrations. 64 is the standard OS default and works across all real-world topologies
+- `Mtu` default: 1400 → 1200 — provides safe headroom for n2n header + encryption + UDP/IP overhead on LTE/5G paths where effective MTU is often 1280–1350
+
+**Bug fix — RegisterInterval default reverted to 20:**
+- Reverts the v2.4.0 change that set `RegisterInterval` to 2
+- Root cause: the native edge loop uses `register_interval / 10` (integer division) for the fast-retry cadence while `sn_wait=1`. With a value of 2, `2/10 = 0`, making the condition `now > last_register_req + 0` always true — the edge hammers the supernode on every main loop iteration instead of every 2 seconds as intended
+- Correct default is **20**, matching `REGISTER_SUPER_INTERVAL_DFL` in `n2n_define.h` and `n2n_android_config_defaults()` in the native layer, which gives a 2s fast-retry (`20/10`) and a 20s normal renewal
+
+**MAC Address Management:**
+- New `MacAddressMode` enum with three modes: `RandomFixed` (default), `FullRandom`, `Device`
+- New `MacMode` property on `N2nConfiguration`
+- New `N2nConfiguration.GenerateRandomMac()` static helper (locally administered unicast, safe for virtual interfaces)
+- New intent extra `ExtraMacAddressMode` for `N2nVpnService`
+- **Bug fix:** previously, leaving `MacAddress` empty caused the native library to generate a new random MAC on every `n2n_android_start()` call. Each reconnect or retry looked like a new device to the supernode, growing its peer table unboundedly. `RandomFixed` (new default) eliminates this by generating once and persisting globally via `SharedPreferences`
+- `Device` mode reads hardware MAC from `/sys/class/net/{wlan0,eth0,wlan1}/address` (sysfs) with `.NET NetworkInterface` as fallback; silently falls back to `RandomFixed` on Android 10+ where hardware MAC access is OS-restricted
+
+### v2.4.0 (February 2026)
+
+**Connection Cancellation:**
+- New `CancelConnection(Context)` static method to cancel ongoing connection attempts
+- New `IsConnecting` static property to check if a connection attempt is in progress
+- Useful when connections are stuck (e.g., waiting for supernode IP assignment)
+
+**Callback Robustness (N2nEdge):**
+- **GCHandle pinning** for all callback delegates to prevent garbage collection during native calls
+- **Thread-safe callbacks** with double-checked locking pattern (`_callbackLock`)
+- **Safe string marshalling** via `SafeMarshalString()` to handle invalid/freed pointers gracefully
+- **No-op callbacks** during disposal instead of passing null to native code, preventing null pointer dereference
+- **Early disposed checks** in all callbacks to prevent use-after-free scenarios
+- Switched from `Debug.WriteLine` to `Android.Util.Log` for proper logcat integration
+
+**VpnService Reliability (N2nVpnService):**
+- **Android API synchronization** with `_androidApiLock` to prevent race conditions during service destruction
+- **`Java.Lang.IllegalStateException` handling** in all callback paths for when service is destroyed mid-operation
+- **Static event sender fix**: `StatusChanged` and `ErrorOccurred` events now provide the service instance as sender instead of null
+- **Instance tracking** via `_currentInstance` with proper lock synchronization
+
+**Configuration Improvements:**
+- `RegisterInterval` default changed from 20 to 2 seconds *(reverted in v2.5.0 — see below)*
+- `MacAddress`, `RegisterInterval`, and `RegisterTtl` now passed through Intent extras to VpnService
+- New Intent extras: `ExtraMacAddress`, `ExtraRegisterInterval`, `ExtraRegisterTtl`
+
+**Startup Cancellation Flow:**
+- `StartVpnAsync()` now accepts a `CancellationToken` with cancellation checks at every critical step
+- Auto IP timeout uses linked cancellation tokens (user cancel + timeout)
+- Proper distinction between user cancellation and timeout in error messages
+
+### v2.3.0 (December 2024)
+
+**New Features:**
+- **Auto IP Mode:** Added support for automatic IP assignment from supernode (DHCP-like)
+  - New `IpMode` property in `N2nConfiguration` (Static or Auto)
+  - New `RequestIpAsync()` method to request IP from supernode
+  - New `GetAssignedIp()` method to retrieve assigned IP
+  - New `IpAssigned` event for async IP assignment notification
+  - New factory method `N2nConfiguration.CreateAutoIp()` for quick setup
+
+**API Additions:**
+- `N2nNative.N2nIpMode` enum (Static=0, Auto=1)
+- `N2nNative.IpAssignedCallback` delegate
+- `N2nNative.n2n_android_request_ip()` P/Invoke
+- `N2nNative.n2n_android_set_ip_assigned_callback()` P/Invoke
+- `N2nNative.n2n_android_get_assigned_ip()` P/Invoke
+- `N2nEdge.IpAssigned` event
+- `N2nEdge.RequestIpAsync()` method
+- `N2nEdge.GetAssignedIp()` method
+
+**Usage:**
+```csharp
+// Auto IP mode
+var config = N2nConfiguration.CreateAutoIp("community", "supernode:7654", "secret");
+var (ip, netmask) = await edge.RequestIpAsync(config);
+config.IpAddress = ip;
+await edge.StartAsync(config, tunFd);
+```
+
 ### v2.2.0 (December 2024)
 
 **Bug Fixes:**
@@ -811,7 +1019,7 @@ This project is licensed under the **MIT License**.
 ```
 MIT License
 
-Copyright (c) 2024 NakanoMiku13
+Copyright (c) 2024-2026 NakanoMiku13
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

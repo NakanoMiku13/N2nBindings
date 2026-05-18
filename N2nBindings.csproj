@@ -7,23 +7,54 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <IsTrimmable>true</IsTrimmable>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
 
-    <!-- Package metadata -->
+    <!-- NuGet Package Settings -->
+    <IsPackable>true</IsPackable>
+    <GeneratePackageOnBuild>false</GeneratePackageOnBuild>
+
+    <!-- Package Identity -->
     <PackageId>N2nBindings</PackageId>
-    <Version>2.2.0</Version>
+    <Version>2.3.0</Version>
     <Authors>NakanoMiku13</Authors>
-    <Description>N2N VPN client bindings for .NET MAUI Android applications. Provides a clean P/Invoke interface to the native n2n library.</Description>
-    <PackageTags>n2n;vpn;p2p;maui;android;networking</PackageTags>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <RepositoryUrl>https://github.com/NakanoMiku13/n2n-android</RepositoryUrl>
+    <Company>NakanoMiku13</Company>
+    <Product>N2nBindings</Product>
+    <Copyright>Copyright (c) 2024 NakanoMiku13</Copyright>
 
-    <!-- Include symbols for debugging -->
+    <!-- Package Description -->
+    <Title>N2N VPN Bindings for .NET MAUI Android</Title>
+    <Description>N2N VPN client bindings for .NET MAUI Android applications. Provides a clean P/Invoke interface to the native n2n peer-to-peer VPN library. Features include async/await support, event-driven status updates, and full VpnService integration.</Description>
+    <PackageTags>n2n;vpn;p2p;peer-to-peer;maui;android;networking;tunnel;virtual-network</PackageTags>
+
+    <!-- Package Links -->
+    <PackageProjectUrl>https://github.com/NakanoMiku13/N2nBindings</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/NakanoMiku13/N2nBindings</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+
+    <!-- Package Content -->
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageReleaseNotes>
+v2.3.0 - December 2024
+- Added Auto IP mode for automatic IP assignment from supernode
+- New RequestIpAsync() method and IpAssigned event
+- New IpMode configuration property (Static/Auto)
+- New CreateAutoIp() factory method
+
+v2.2.0 - December 2024
+- Fixed TUN interface becoming unresponsive after ~10 seconds
+
+See full changelog at: https://github.com/NakanoMiku13/N2nBindings
+    </PackageReleaseNotes>
+
+    <!-- Symbol Package -->
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
-    <DevelopmentDependency>false</DevelopmentDependency>
 
-    <!-- Allow unsafe code for P/Invoke -->
-    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <!-- Documentation -->
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
   </PropertyGroup>
 
   <!-- Dependencies -->
@@ -32,8 +63,14 @@
     <PackageReference Include="Microsoft.Maui.Controls" Version="9.0.51" />
   </ItemGroup>
 
+  <!-- Include README and LICENSE in NuGet package -->
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="" />
+    <None Include="LICENSE" Pack="true" PackagePath="" />
+  </ItemGroup>
+
   <!--
-    Native library inclusion
+    Native library inclusion for build
     The libn2n_android.so files are built from: https://github.com/NakanoMiku13/n2n-android
   -->
   <ItemGroup>
@@ -41,6 +78,14 @@
     <AndroidNativeLibrary Include="lib\armeabi-v7a\libn2n_android.so" Abi="armeabi-v7a" />
     <AndroidNativeLibrary Include="lib\x86\libn2n_android.so" Abi="x86" />
     <AndroidNativeLibrary Include="lib\x86_64\libn2n_android.so" Abi="x86_64" />
+  </ItemGroup>
+
+  <!-- Include native libraries in NuGet package -->
+  <ItemGroup>
+    <None Include="lib\arm64-v8a\libn2n_android.so" Pack="true" PackagePath="lib\net9.0-android\lib\arm64-v8a" />
+    <None Include="lib\armeabi-v7a\libn2n_android.so" Pack="true" PackagePath="lib\net9.0-android\lib\armeabi-v7a" />
+    <None Include="lib\x86\libn2n_android.so" Pack="true" PackagePath="lib\net9.0-android\lib\x86" />
+    <None Include="lib\x86_64\libn2n_android.so" Pack="true" PackagePath="lib\net9.0-android\lib\x86_64" />
   </ItemGroup>
 
 </Project>

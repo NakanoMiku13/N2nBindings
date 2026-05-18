@@ -38,6 +38,22 @@ namespace N2nBindings
             Speck = 4
         }
 
+        /// <summary>
+        /// IP address assignment mode
+        /// </summary>
+        public enum N2nIpMode
+        {
+            /// <summary>
+            /// Static IP address (user-defined)
+            /// </summary>
+            Static = 0,
+
+            /// <summary>
+            /// Automatic IP from supernode
+            /// </summary>
+            Auto = 1
+        }
+
         #endregion
 
         #region Structures
@@ -76,6 +92,7 @@ namespace N2nBindings
             public int Mtu;
             public int LocalPort;
             public N2nEncryption Encryption;
+            public N2nIpMode IpMode;
 
             [MarshalAs(UnmanagedType.I1)]
             public bool AllowP2P;
@@ -140,6 +157,14 @@ namespace N2nBindings
         /// </summary>
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         public delegate void SocketCallback(int socketFd, IntPtr userData);
+
+        /// <summary>
+        /// IP address assigned callback delegate.
+        /// Called when an IP address has been assigned by the supernode (auto IP mode).
+        /// Use this to configure the VPN interface with the assigned IP before calling Start().
+        /// </summary>
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        public delegate void IpAssignedCallback(IntPtr ipAddress, IntPtr netmask, IntPtr userData);
 
         #endregion
 
@@ -228,6 +253,14 @@ namespace N2nBindings
         public static extern void n2n_android_set_socket_callback(SocketCallback callback, IntPtr userData);
 
         /// <summary>
+        /// Set IP address assigned callback.
+        /// Register this callback before calling n2n_android_request_ip() to receive
+        /// the IP address assigned by the supernode.
+        /// </summary>
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern void n2n_android_set_ip_assigned_callback(IpAssignedCallback callback, IntPtr userData);
+
+        /// <summary>
         /// Set log level
         /// </summary>
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
@@ -254,6 +287,25 @@ namespace N2nBindings
         [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
         public static extern int n2n_android_get_socket();
 
+        /// <summary>
+        /// Request IP address from supernode (auto IP mode).
+        /// Connects to the supernode to request an automatic IP address assignment.
+        /// The assigned IP will be delivered via the IpAssigned callback.
+        /// </summary>
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int n2n_android_request_ip(ref N2nConfig config);
+
+        /// <summary>
+        /// Get the last assigned IP address (auto IP mode).
+        /// Returns the IP address that was last assigned by the supernode.
+        /// </summary>
+        [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+        public static extern int n2n_android_get_assigned_ip(
+            [MarshalAs(UnmanagedType.LPStr)] System.Text.StringBuilder ipBuf,
+            int ipBufSize,
+            [MarshalAs(UnmanagedType.LPStr)] System.Text.StringBuilder? netmaskBuf,
+            int netmaskBufSize);
+
         #endregion
 
         #region Helper Methods
@@ -274,6 +326,31 @@ namespace N2nBindings
         {
             IntPtr ptr = n2n_android_get_version();
             return ptr != IntPtr.Zero ? Marshal.PtrToStringAnsi(ptr) ?? "unknown" : "unknown";
+        }
+
+        /// <summary>
+        /// Get the assigned IP address and netmask as managed strings.
+        /// </summary>
+        /// <param name="ipAddress">Assigned IP address, or null if not assigned</param>
+        /// <param name="netmask">Assigned netmask, or null if not assigned</param>
+        /// <returns>true if IP has been assigned, false otherwise</returns>
+        public static bool GetAssignedIp(out string? ipAddress, out string? netmask)
+        {
+            var ipBuf = new System.Text.StringBuilder(16);
+            var netmaskBuf = new System.Text.StringBuilder(16);
+
+            int result = n2n_android_get_assigned_ip(ipBuf, 16, netmaskBuf, 16);
+
+            if (result == 0)
+            {
+                ipAddress = ipBuf.ToString();
+                netmask = netmaskBuf.ToString();
+                return true;
+            }
+
+            ipAddress = null;
+            netmask = null;
+            return false;
         }
 
         #endregion
